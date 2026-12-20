@@ -18,6 +18,7 @@
 #include "ui.h"
 #include "art.h"
 #include "ai.h"
+#include "transit.h"
 
 #define APP_VERSION "1.0.0"
 
@@ -37,6 +38,10 @@ typedef struct {
     int depart, back;             /* SCR_DETAIL: 出発・帰宅の時刻（分） */
     uint32_t genres;
     Plan plan;
+    int ymd, wday;                /* SCR_DETAIL: 出かける日（20261220 と曜日。0 = 日曜） */
+    Ride ride[PLAN_MAX];          /* SCR_DETAIL: 時刻表で見つかった便（その見どころへの移動） */
+    unsigned char has_ride[PLAN_MAX];
+    int ride_late;                /* 便に合わせたので、帰りがおそくなる分（分） */
 } Screen;
 
 #define STACK_MAX 8
@@ -93,7 +98,7 @@ static struct {
     float budget_knob;            /* 予算のつまみの位置 0〜1 */
     double budget_t;              /* 予算を変えた時刻（数字が浮く） */
     int fit_key, fit_budget, fit_count;   /* 予算に収まるエリアの数（覚えておく） */
-    float budget_y, time_y;       /* 試験の自動操作が使う */
+    float budget_y, time_y, plan_y;   /* 試験の自動操作が使う */
     int mood_region[GENRE_COUNT]; /* 気分の札の絵に使うエリア */
     char result_text[512];        /* 一覧の元になった文 */
     float tab_anim;               /* タブの下の丸い札の位置 */
@@ -265,6 +270,80 @@ static void pop(void) {
     A.anim_start = ui.now;
 }
 
+static int days_in_month(int y, int m);
+static void trip_date_y(int which, int *year, int *month, int *day, int *wday);
+
+/* ---- 電車・バスの時刻（gtfs/ の時刻の束。入っていなければ距離の目安のまま） ---- */
+static void transit_ensure(void) {
+    static int tried;
+    if (tried) return;
+    tried = 1;
+    char *list = SDL_LoadFile("gtfs/feeds.txt", NULL);
+    if (!list) return;
+    int trips = 0;
+    for (char *line = list, *next; line && *line; line = next) {
+        next = SDL_strchr(line, '\n');
+        if (next) *next++ = 0;
+        size_t n = SDL_strlen(line);
+        while (n && (line[n - 1] == '\r' || line[n - 1] == ' ')) line[--n] = 0;
+        if (!n || line[0] == '#') continue;
+        char path[160];
+        SDL_snprintf(path, sizeof path, "gtfs/%s", line);
+        size_t len = 0;
+        char *buf = SDL_LoadFile(path, &len);
+        if (buf) { trips += transit_load_pack(buf, len); SDL_free(buf); }
+    }
+    SDL_free(list);
+    SDL_Log("時刻表: %d の束・%d 便", transit_feed_count(), trips);
+}
+
+/* 回りかたの「バス・電車で」の移動に、時刻表の便をあて、着く時刻をその便に合わせて後ろへずらす */
+static void find_rides(Screen *s) {
+    SDL_zeroa(s->has_ride);
+    s->ride_late = 0;
+    transit_ensure();
+    if (!transit_feed_count()) return;
+    int y, m, d, w;
+    trip_date_y(A.trip_day, &y, &m, &d, &w);
+    s->ymd = y * 10000 + m * 100 + d;
+    s->wday = w;
+    const Region *rg = &REGIONS[s->region];
+    Plan *p = &s->plan;
+    int shift = 0;
+    for (int i = 0; i < p->count; i++) {
+        PlanStop *ps = &p->stops[i];
+        if (i > 0 && p->stops[i - 1].day != ps->day) { p->day_end[p->stops[i - 1].day - 1] += shift; shift = 0; }
+        ps->arrive += shift;
+        ps->leave += shift;
+        if (ps->walk) continue;
+        double flat = rg->lat, flng = rg->lng;   /* その日の最初は駅（宿）から */
+        if (i > 0 && p->stops[i - 1].day == ps->day) { flat = SPOTS[p->stops[i - 1].spot].lat; flng = SPOTS[p->stops[i - 1].spot].lng; }
+        const Spot *sp = &SPOTS[ps->spot];
+        /* 2日目以降は、その日の日付で探す */
+        int ymd = s->ymd, wd = (w + ps->day - 1) % 7;
+        if (ps->day > 1) {
+            int yy = y, mm = m, dd = d;
+            for (int k = 1; k < ps->day; k++)
+                if (++dd > days_in_month(yy, mm)) { dd = 1; if (++mm > 12) { mm = 1; yy++; } }
+            ymd = yy * 10000 + mm * 100 + dd;
+        }
+        int start = ps->arrive - ps->move_min;
+        if (!transit_find(flat, flng, sp->lat, sp->lng, ymd, wd, start, &s->ride[i])) continue;
+        s->has_ride[i] = 1;
+        int na = s->ride[i].arr + s->ride[i].walk_from;
+        if (sp->open >= 0 && sp->close > sp->open && na < sp->open * 60) na = sp->open * 60;   /* 開くまで待つ */
+        shift += na - ps->arrive;
+        ps->move_min = na - start;
+        ps->leave = na + (ps->leave - ps->arrive);
+        ps->arrive = na;
+    }
+    if (p->count) {
+        int last = p->stops[p->count - 1].day;
+        p->day_end[last - 1] += shift;
+        if (last == p->days && shift > 0) s->ride_late = shift;
+    }
+}
+
 static void open_detail(int region, int days, int origin, uint32_t genres) {
     Screen *s = push(SCR_DETAIL);
     s->region = region;
@@ -276,6 +355,7 @@ static void open_detail(int region, int days, int origin, uint32_t genres) {
     s->depart = A.depart;
     s->back = A.back;
     engine_plan_at(region, days, origin, genres, s->transport, s->depart, s->back, &s->plan);
+    find_rides(s);
 }
 
 static void blur_field(void) {
@@ -307,7 +387,8 @@ static int days_in_month(int y, int m) {
 }
 
 /* 出かける日: 0 今日、1 明日、2 今度の土曜、3 今度の日曜（今日・明日と重なるときは次の週） */
-static void trip_date(int which, int *month, int *day, int *wday) {
+static void trip_date(int which, int *month, int *day, int *wday) { trip_date_y(which, NULL, month, day, wday); }
+static void trip_date_y(int which, int *year, int *month, int *day, int *wday) {
     int y = A.year ? A.year : 2026, m = A.month, d = A.day;
     int w = SDL_GetDayOfWeek(y, m, d);
     if (w < 0) w = 0;
@@ -316,6 +397,7 @@ static void trip_date(int which, int *month, int *day, int *wday) {
     for (int i = 0; i < add; i++) {
         if (++d > days_in_month(y, m)) { d = 1; if (++m > 12) { m = 1; y++; } }
     }
+    if (year) *year = y;
     if (month) *month = m;
     if (day) *day = d;
     if (wday) *wday = (w + add) % 7;
@@ -2380,11 +2462,13 @@ static float scr_detail(Screen *s, float y) {
     y += 50;
 
     /* 回りかた */
+    A.plan_y = y;
     y = section(y + 8, "回りかた");
     TLItem items[64];
     int n = build_timeline(s, items, 64);
     float tcol = x, dotx = x + 58, cardx = x + 74, cardw = w - 74;
     float prev_dot = -1;
+    int any_ride = 0;
     for (int i = 0; i < n; i++) {
         TLItem *it = &items[i];
         char tm[16];
@@ -2396,6 +2480,34 @@ static float scr_detail(Screen *s, float y) {
             continue;
         }
         if (it->kind == TL_MOVE) {
+            if (s->has_ride[it->stop]) {
+                /* 時刻表で見つかった便: 「9:10 発 四条京阪前」「9:18 着 清水道」と、系統・行き先・事業者 */
+                const Ride *rd = &s->ride[it->stop];
+                char a[16], b[16], c[16], l1[160], l2[160], l3[260];
+                hhmm(rd->dep % (24 * 60), a, sizeof a);
+                hhmm(rd->arr % (24 * 60), b, sizeof b);
+                hhmm((rd->arr + rd->walk_from) % (24 * 60), c, sizeof c);
+                SDL_snprintf(l1, sizeof l1, "%s 発  %s", a, rd->from);
+                SDL_snprintf(l2, sizeof l2, "%s 着  %s", b, rd->to);
+                SDL_snprintf(l3, sizeof l3, "%s%s%s%s ・ %s ・ 乗り場まで歩いて%d分、降りて%d分（%sごろ着）", rd->route,
+                             rd->headsign[0] ? " " : "", rd->headsign, rd->headsign[0] ? "行" : "", rd->agency, rd->walk_to,
+                             rd->walk_from, c);
+                float pad = 10, tx = cardx + 34, tw = cardw - 34 - pad, lh1 = fs(14) * 1.45f, lh2 = fs(12) * 1.45f;
+                float h1 = text_draw_wrapped(FONT_BOLD, fs(14), 0, 0, tw, lh1, ui.th.blue_text, l1, 2, 0);
+                float h2 = text_draw_wrapped(FONT_BOLD, fs(14), 0, 0, tw, lh1, ui.th.blue_text, l2, 2, 0);
+                float h3 = text_draw_wrapped(FONT_REGULAR, fs(12), 0, 0, tw, lh2, ui.th.label2, l3, 3, 0);
+                float bh = pad + h1 + h2 + 3 + h3 + pad;
+                y += 4;
+                ui_rrect(cardx, y, cardw, bh, 12, ui.th.blue_soft);
+                ui_icon(ICON_TRAIN, cardx + 10, y + pad + 1, 16, ui.th.blue_text);
+                float ty = y + pad;
+                ty += text_draw_wrapped(FONT_BOLD, fs(14), tx, ty, tw, lh1, ui.th.blue_text, l1, 2, 1);
+                ty += text_draw_wrapped(FONT_BOLD, fs(14), tx, ty, tw, lh1, ui.th.blue_text, l2, 2, 1) + 3;
+                text_draw_wrapped(FONT_REGULAR, fs(12), tx, ty, tw, lh2, ui.th.label2, l3, 3, 1);
+                y += bh + 8;
+                any_ride = 1;
+                continue;
+            }
             float h = fs(13) * 1.45f + 12;
             ui_icon(s->plan.stops[it->stop].walk ? ICON_WALK : ICON_TRAIN, cardx + 2, y + 6, 15, ui.th.label3);
             text_draw(FONT_REGULAR, fs(13), cardx + 24, y + 6, ui.th.label2, it->text, -1);
@@ -2446,8 +2558,18 @@ static float scr_detail(Screen *s, float y) {
         prev_dot = doty;
         y += h + 6;
     }
-    y = footnote(y + 4,
-                 "時刻と移動は、距離から出した目安です。電車・バスの時刻、開いている時間、料金は出かける前に確かめてください。");
+    if (any_ride && s->ride_late > 0) {
+        char note[200];
+        SDL_snprintf(note, sizeof note, "時刻表の便に合わせたので、帰りは目安より%d分おそくなります。", s->ride_late);
+        y = footnote(y + 4, note);
+    }
+    if (any_ride)
+        y = footnote(y + 4,
+                     "青い枠の便は、事業者が公開している時刻表（GTFS）から1本で行ける便を選んだものです。"
+                     "それ以外の時刻と移動は距離からの目安です。運休や遅れ、開いている時間、料金は出かける前に確かめてください。");
+    else
+        y = footnote(y + 4,
+                     "時刻と移動は、距離から出した目安です。電車・バスの時刻、開いている時間、料金は出かける前に確かめてください。");
     return y;
 }
 
@@ -2614,6 +2736,16 @@ static float scr_credits(Screen *s, float y) {
         static int tried;
         if (!tried) { tried = 1; credits = SDL_LoadFile("photos/CREDITS.txt", NULL); }
         if (credits) y = text_card(y, "写真", credits);
+    }
+    transit_ensure();
+    if (transit_feed_count()) {
+        /* 時刻表（GTFS）の出典。束の F 行から */
+        char buf[1600] = "";
+        for (int i = 0; i < transit_feed_count(); i++) {
+            size_t len = SDL_strlen(buf);
+            SDL_snprintf(buf + len, sizeof buf - len, "%s%s", i ? "\n\n" : "", transit_feed_credit(i));
+        }
+        y = text_card(y, "電車・バスの時刻", buf);
     }
     y = text_card(y, "書体",
                   "Noto Sans JP（SIL Open Font License 1.1）。");
@@ -2952,19 +3084,21 @@ static int shots_tick(void) {
     case 31: shot_next = ui.now + 2.2; break;   /* ローカルAIの答えを待つ */
     case 32: save_shot("14b-results-ai"); break;
     case 33: open_detail(A.result.items[0].region, A.result.days, A.result.origin, A.result.genres); break;
-    case 34: save_shot("15-detail"); break;
-    case 35: toggle_saved(top()); switch_tab(TAB_SAVED); break;
-    case 36: save_shot("16-saved"); break;
-    case 37: switch_tab(TAB_SETTINGS); break;
-    case 38: save_shot("17-settings"); break;
-    case 39: switch_tab(TAB_SEARCH); pop(); pop(); push(SCR_PICK); break;
-    case 40: save_shot("18-pick"); break;
-    case 41: pop(); switch_tab(TAB_HOME); break;
-    case 42: top()->scroll = max_scroll(top()); break;
-    case 43: save_shot("19-home-saved"); top()->scroll = 0; break;
-    case 44: switch_tab(TAB_SETTINGS); push(SCR_CREDITS); break;
-    case 45: top()->scroll = 520; break;
-    case 46: save_shot("20-credits"); break;
+    case 34: save_shot("15-detail"); top()->scroll += A.plan_y - content_top() - 8; break;
+    case 35: save_shot("15b-detail-plan"); top()->scroll += 640; break;
+    case 36: save_shot("15c-detail-plan2"); top()->scroll = 0; break;
+    case 37: toggle_saved(top()); switch_tab(TAB_SAVED); break;
+    case 38: save_shot("16-saved"); break;
+    case 39: switch_tab(TAB_SETTINGS); break;
+    case 40: save_shot("17-settings"); break;
+    case 41: switch_tab(TAB_SEARCH); pop(); pop(); push(SCR_PICK); break;
+    case 42: save_shot("18-pick"); break;
+    case 43: pop(); switch_tab(TAB_HOME); break;
+    case 44: top()->scroll = max_scroll(top()); break;
+    case 45: save_shot("19-home-saved"); top()->scroll = 0; break;
+    case 46: switch_tab(TAB_SETTINGS); push(SCR_CREDITS); break;
+    case 47: top()->scroll = max_scroll(top()); break;
+    case 48: save_shot("20-credits"); break;
     default: return 1;
     }
     return 0;

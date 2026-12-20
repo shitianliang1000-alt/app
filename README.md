@@ -110,6 +110,24 @@ TABISAKI_AI_URL=off ./build/tabisaki          # 使わない
 - 設定の「ローカルAI（パソコン）」で、使う・使わないを切り替えられます
 - iPhone・Android・Windows では今は使いません（つなぎ先を決める画面がまだ無いため）
 
+### 電車・バスの時刻（`src/transit.c`）
+
+事業者が公開している時刻表のオープンデータ（GTFS・GTFS-JP）を、`tools/gtfs_pack.py` で
+「収録した見どころと玄関口の駅から 600m 以内の乗り場と、そこを通る便」だけの小さな束にして
+`assets/gtfs/` に入れておくと、回りかたの「バス・電車で」の移動に、実際に乗れる便（乗り換えなしの1本）を出します。
+着く時刻はその便に合わせてずらし、帰りがおそくなるときはそう書きます。束に無い路線・日・時間帯は、今までどおり距離の目安です。
+
+```sh
+python3 app-c/tools/gtfs_pack.py 京都市バス.zip --name "京都市バス" --agency "京都市交通局" \
+    --license "CC BY 4.0" --url "<配布ページ>" -o app-c/assets/gtfs/kyoto-citybus.tsv   # feeds.txt にも名前を足す
+```
+
+- 運行日は calendar.txt と calendar_dates.txt（祝日・年末年始の差し替え）で決めます
+- 出典と許諾は束の先頭に書き、「データの出典」に出します。入れるのは CC BY など、配布して使える許諾のものだけ
+- 時刻の出どころは提供元として並べてあり（`transit.c` の `PROVIDERS`）、公共交通オープンデータセンター（ODPT）の
+  API などもあとから足せます（利用者の登録と鍵、HTTPS の部品が要るので今は入れていません）
+- 乗換案内などのサイトから時刻を読み取ること（スクレイピング）は、各サイトの利用規約で禁じられているので使いません
+
 ## 組み立てかた
 
 まず、SDL3 のソースと書体を取ってきます（リポジトリには入れていません）。
@@ -174,17 +192,18 @@ app-c/
   src/text.c, text.h 日本語の文字（stb_truetype、折り返しと行頭の禁則）
   src/engine.c, .h  行き先を選ぶ・回りかたを組む（SDL に頼らない）
   src/ai.c, ai.h    ローカルAI（OpenAI 互換）に並べ直しを頼む（パソコンだけ）
+  src/transit.c, .h 電車・バスの時刻（GTFS の束を読み、1本で行ける便を探す）
   src/data_gen.c    収録（自動で作る）
-  tests/engine_test.c
+  tests/engine_test.c, transit_test.c（tests/fixtures/ は試験用の作りものの束）
   android/          AndroidManifest・アイコン・入口の Java・build.sh
   ios/              Info.plist・起動画面・アイコン・build.sh
-  tools/            fetch_deps.sh・gen_data.py
+  tools/            fetch_deps.sh・gen_data.py・gtfs_pack.py
 ```
 
 ## まだ無いもの
 
 - 地図（Capacitor 版の Leaflet にあたるもの）。C で地図の画像を出すには地図の配信元の条件を決める必要があります
-- 電車・バスの実際の時刻（中継 `PROXY_URL` につなぐには HTTP の部品が要ります）
+- 電車・バスの時刻の実データ（読む仕組みと試験はあり。束はまだ入れていません）・乗り換えを含む経路
 - ストアへの公開（署名の鍵・審査。iPhone は Apple Developer への登録が要ります）
 
 ## ライセンス

@@ -40,6 +40,7 @@ set(SOURCES
   src/ui.c
   src/art.c
   src/ai.c
+  src/transit.c
   src/text.c
   src/engine.c
   src/data_gen.c
@@ -51,6 +52,8 @@ set(FONTS
 )
 # 写真（あれば）。出典は assets/photos/CREDITS.txt
 file(GLOB PHOTOS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/CREDITS.txt")
+# 電車・バスの時刻の束（あれば）。tools/gtfs_pack.py で作り、feeds.txt に名前を並べる
+file(GLOB GTFS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/gtfs/*.tsv" "${CMAKE_CURRENT_SOURCE_DIR}/assets/gtfs/feeds.txt")
 
 foreach(f ${FONTS})
   if(NOT EXISTS "${f}")
@@ -67,11 +70,14 @@ if(ANDROID)
   set(APP main)
 elseif(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
   set(IOS_RESOURCES ios/LaunchScreen.storyboard ios/Assets.xcassets)
-  add_executable(tabisaki MACOSX_BUNDLE ${SOURCES} ${FONTS} ${PHOTOS} ${IOS_RESOURCES})
+  add_executable(tabisaki MACOSX_BUNDLE ${SOURCES} ${FONTS} ${PHOTOS} ${GTFS} ${IOS_RESOURCES})
   # 書体は .app の中の fonts/ に（iOS の .app は平らなので Resources が一番上になります）
   set_source_files_properties(${FONTS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/fonts")
   if(PHOTOS)
     set_source_files_properties(${PHOTOS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/photos")
+  endif()
+  if(GTFS)
+    set_source_files_properties(${GTFS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/gtfs")
   endif()
   set_target_properties(tabisaki PROPERTIES
     RESOURCE "${IOS_RESOURCES}"
@@ -93,6 +99,11 @@ else()
     add_custom_command(TARGET tabisaki POST_BUILD
       COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tabisaki>/photos"
       COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PHOTOS} "$<TARGET_FILE_DIR:tabisaki>/photos/")
+  endif()
+  if(GTFS)
+    add_custom_command(TARGET tabisaki POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tabisaki>/gtfs"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${GTFS} "$<TARGET_FILE_DIR:tabisaki>/gtfs/")
   endif()
   set(APP tabisaki)
 endif()
@@ -116,4 +127,10 @@ if(NOT ANDROID AND NOT CMAKE_SYSTEM_NAME STREQUAL "iOS")
   endif()
   enable_testing()
   add_test(NAME engine COMMAND engine_test)
+  add_executable(transit_test tests/transit_test.c src/transit.c)
+  target_include_directories(transit_test PRIVATE src)
+  if(NOT MSVC)
+    target_link_libraries(transit_test PRIVATE m)
+  endif()
+  add_test(NAME transit COMMAND transit_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/transit_mini.tsv")
 endif()
