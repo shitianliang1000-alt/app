@@ -418,6 +418,30 @@ void ui_icon(int icon, float x, float y, float s, Color c) {
         }
         break;
     }
+    case ICON_HOME_FILL: {
+        /* 家（app1 のホームのアイコンと同じ形: 三角の屋根と四角） */
+        float pts[] = {P(0.15f, 0.44f), P(0.50f, 0.17f), P(0.85f, 0.44f), P(0.85f, 0.84f), P(0.15f, 0.84f)};
+        ui_fan(pts, 5, P(0.5f, 0.55f), c);
+        ui_rrect(x + 0.15f * s, y + 0.62f * s, 0.70f * s, 0.22f * s, s * 0.05f, c);
+        break;
+    }
+    case ICON_HOME: {
+        float p[] = {0.16f, 0.44f, 0.50f, 0.18f, 0.84f, 0.44f, 0.84f, 0.84f, 0.16f, 0.84f};
+        for (int i = 0; i < 5; i++) {
+            int j = (i + 1) % 5;
+            ui_line(P(p[i * 2], p[i * 2 + 1]), P(p[j * 2], p[j * 2 + 1]), t * 1.1f, c);
+        }
+        ui_line(P(0.42f, 0.84f), P(0.42f, 0.62f), t, c);
+        ui_line(P(0.42f, 0.62f), P(0.58f, 0.62f), t, c);
+        ui_line(P(0.58f, 0.62f), P(0.58f, 0.84f), t, c);
+        break;
+    }
+    case ICON_SLIDERS:
+        /* 条件（app1 の三本線） */
+        ui_line(P(0.12f, 0.25f), P(0.88f, 0.25f), t * 1.1f, c);
+        ui_line(P(0.25f, 0.50f), P(0.75f, 0.50f), t * 1.1f, c);
+        ui_line(P(0.38f, 0.75f), P(0.62f, 0.75f), t * 1.1f, c);
+        break;
     case ICON_SETTINGS:
         /* 歯車: 輪と8つの歯 */
         for (int i = 0; i < 8; i++) {

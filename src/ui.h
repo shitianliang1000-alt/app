@@ -97,7 +97,8 @@ void ui_ring(float cx, float cy, float r, float thick, Color c);
 
 /* アイコン（size は一辺 pt） */
 enum { ICON_SEARCH, ICON_BOOKMARK, ICON_BOOKMARK_FILL, ICON_SETTINGS, ICON_CHEVRON_R, ICON_CHEVRON_L,
-       ICON_CLOSE, ICON_PIN, ICON_TRAIN, ICON_WALK, ICON_CHECK, ICON_SPARKLE, ICON_CLOCK };
+       ICON_CLOSE, ICON_PIN, ICON_TRAIN, ICON_WALK, ICON_CHECK, ICON_SPARKLE, ICON_CLOCK,
+       ICON_HOME, ICON_HOME_FILL, ICON_SLIDERS };
 void ui_icon(int icon, float x, float y, float size, Color c);
 
 /* 押したか */

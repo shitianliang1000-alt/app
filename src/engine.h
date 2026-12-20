@@ -78,6 +78,7 @@ typedef struct {
     int budget;           /* 予算のめやす（ひとり・円。0 = おまかせ） */
     int transport;        /* TR_* */
     int mix;              /* MIX_* */
+    int depart, back;     /* 出発・帰宅の時刻（0時からの分。0 = 8:00 発・20:30 着） */
 } Query;
 
 /* 希望の文を読んだ結果 */
@@ -109,6 +110,7 @@ typedef struct {
     uint32_t genres;      /* 札と文を合わせた気分 */
     int days, origin;
     int people, budget, transport, mix;   /* 選んだ条件（そのまま） */
+    int depart, back;
 } Result;
 
 void engine_parse(const Query *q, Parsed *out);
@@ -151,6 +153,8 @@ typedef struct {
 
 void engine_plan(int region, int days, int origin, uint32_t genres, Plan *out);
 void engine_plan_by(int region, int days, int origin, uint32_t genres, int transport, Plan *out);
+/* 出発と帰宅の時刻（0時からの分。0 = いつもの 8:00 と 20:30）も決めて回りかたを作る */
+void engine_plan_at(int region, int days, int origin, uint32_t genres, int transport, int depart, int back, Plan *out);
 
 /* 見頃か（今日が MMDD の範囲に入るか） */
 int engine_in_season(const Spot *s, int month, int day, const char **label);

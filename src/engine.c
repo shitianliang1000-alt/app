@@ -291,6 +291,8 @@ void engine_suggest(const Query *q, Result *out) {
     out->budget = q->budget;
     out->transport = q->transport;
     out->mix = q->mix;
+    out->depart = q->depart;
+    out->back = q->back;
 
     static Suggestion all[4096];
     int n = 0;
@@ -382,6 +384,13 @@ void engine_suggest(const Query *q, Result *out) {
             if (h > 7.0f) score -= (h - 7.0f) * 2.0f;
         }
 
+        /* 出発・帰宅の時刻: 日帰りで、現地にいられる時間が短いと下げる */
+        if (days == DAYS_DAYTRIP && q->depart > 0 && q->back > q->depart) {
+            int stay = (q->back - q->depart) - 2 * s.minutes;
+            if (stay < 180) score -= (float)(180 - stay) / 60.0f * 5.0f;
+            if (stay < 60) score -= 20.0f;
+        }
+
         if (s.minutes < 40 && p->region != r) score -= 4.0f;   /* 近すぎると旅らしくない */
 
         /* 予算: 収まれば少し上げ、こえるほど大きく下げる */
@@ -449,6 +458,10 @@ void engine_plan(int region, int days, int origin, uint32_t genres, Plan *out) {
 }
 
 void engine_plan_by(int region, int days, int origin, uint32_t genres, int transport, Plan *out) {
+    engine_plan_at(region, days, origin, genres, transport, 0, 0, out);
+}
+
+void engine_plan_at(int region, int days, int origin, uint32_t genres, int transport, int dep_min, int back_min, Plan *out) {
     memset(out, 0, sizeof *out);
     const Region *rg = &REGIONS[region];
     if (origin < 0 || origin >= ORIGIN_COUNT) origin = 2;
@@ -471,13 +484,13 @@ void engine_plan_by(int region, int days, int origin, uint32_t genres, int trans
     for (int d = 0; d < out->days; d++) {
         int start, end;
         if (d == 0) {
-            start = 8 * 60 + out->travel_min;           /* 8時に出て、着いた時刻から */
+            start = (dep_min > 0 ? dep_min : 8 * 60) + out->travel_min;   /* 出た時刻に移動を足す（いつもは8時発） */
             if (start < 9 * 60 + 30) start = 9 * 60 + 30;
         } else {
             start = 9 * 60;
         }
         if (d == out->days - 1) {
-            end = 20 * 60 + 30 - out->travel_min;     /* 20時半ごろまでに帰り着く */
+            end = (back_min > 0 ? back_min : 20 * 60 + 30) - out->travel_min;   /* 帰り着く時刻から逆算（いつもは20時半） */
             if (end > 17 * 60 + 30) end = 17 * 60 + 30;
         } else {
             end = 17 * 60 + 30;

@@ -112,6 +112,26 @@ int main(void) {
         CHECK(hidden >= 1, "穴場多めにすると、穴場の理由がつく所が出る（%d件）", hidden);
     }
 
+    /* ---- 出発・帰宅の時刻 ---- */
+    {
+        Query q; memset(&q, 0, sizeof q);
+        q.days = DAYS_DAYTRIP; q.origin = 2; q.month = 12; q.day = 20;
+        q.depart = 10 * 60; q.back = 16 * 60;   /* 10時に出て16時に帰る（6時間） */
+        engine_suggest(&q, &r);
+        int ok_t = r.count > 0;
+        for (int i = 0; i < r.count && i < 5; i++)
+            if ((q.back - q.depart) - 2 * r.items[i].minutes < 120) ok_t = 0;
+        CHECK(ok_t, "6時間しかないときは、上の5件とも現地に2時間以上いられる");
+        CHECK(r.depart == 600 && r.back == 960, "出発と帰宅の時刻が結果に残る");
+        Plan pt;
+        engine_plan_at(r.items[0].region, 1, 2, 0, TR_ANY, 10 * 60, 16 * 60, &pt);
+        CHECK(pt.day_start[0] >= 10 * 60 + pt.travel_min, "10時発なら、着いてから回り始める");
+        int last_ok = 1;
+        for (int i = 0; i < pt.count; i++)
+            if (pt.stops[i].leave + pt.travel_min > 16 * 60 + 60) last_ok = 0;
+        CHECK(last_ok, "16時に帰れるよう、最後の場所を早めに出る");
+    }
+
     printf("\n%s（失敗 %d）\n", failures ? "NG" : "すべて ok", failures);
     return failures ? 1 : 0;
 }

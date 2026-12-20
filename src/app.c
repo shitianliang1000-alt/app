@@ -24,8 +24,8 @@
 /* 状態                                                                */
 /* ------------------------------------------------------------------ */
 
-enum { SCR_HOME, SCR_RESULTS, SCR_DETAIL, SCR_ORIGIN, SCR_SAVED, SCR_SETTINGS, SCR_CREDITS, SCR_ABOUT_AI };
-enum { TAB_SEARCH, TAB_SAVED, TAB_SETTINGS, TAB_COUNT };
+enum { SCR_HOME, SCR_SEARCH, SCR_RESULTS, SCR_DETAIL, SCR_ORIGIN, SCR_PICK, SCR_SAVED, SCR_SETTINGS, SCR_CREDITS, SCR_ABOUT_AI };
+enum { TAB_HOME, TAB_SEARCH, TAB_SAVED, TAB_SETTINGS, TAB_COUNT };
 
 typedef struct {
     int type;
@@ -33,6 +33,7 @@ typedef struct {
     float drag_scroll;            /* 引っぱり始めたときの位置 */
     int region, days, origin;     /* SCR_DETAIL */
     int transport, people;        /* SCR_DETAIL: 移動手段と人数（費用の目安に使う） */
+    int depart, back;             /* SCR_DETAIL: 出発・帰宅の時刻（分） */
     uint32_t genres;
     Plan plan;
 } Screen;
@@ -84,8 +85,16 @@ static struct {
     float mix_thumb;
     int more_open;                /* こだわりを開いている */
     float more_t, more_h, form_h;
-    float cta_inline_y;           /* ホームのボタンの位置（画面の上から） */
-    int float_cta;                /* ボタンが画面の下に隠れているので、下に浮かべている */
+    int depart, back;             /* 出発・帰宅の時刻（0時からの分） */
+    float card_h[4];              /* 条件のカードの高さ（描いて測った値） */
+    int slider_grab;              /* つかんでいるつまみ（0 なし、1 予算、2 出発、3 帰宅） */
+    float press_scroll;           /* 押したときの画面の位置 */
+    float budget_knob;            /* 予算のつまみの位置 0〜1 */
+    double budget_t;              /* 予算を変えた時刻（数字が浮く） */
+    int fit_key, fit_budget, fit_count;   /* 予算に収まるエリアの数（覚えておく） */
+    float budget_y, time_y;       /* 試験の自動操作が使う */
+    int mood_region[GENRE_COUNT]; /* 気分の札の絵に使うエリア */
+    char result_text[512];        /* 一覧の元になった文 */
 
     /* 設定 */
     int theme_mode;               /* 0 端末に合わせる、1 明るい、2 暗い */
@@ -141,6 +150,7 @@ static void save_prefs(void) {
                  A.reduce_motion, A.origin, A.days, (unsigned)A.genres);
     SDL_IOprintf(io, "people=%d\nbudget=%d\ntransport=%d\nmix=%d\npurposes=%u\n", A.people, A.budget, A.transport,
                  A.mix, (unsigned)A.purposes);
+    SDL_IOprintf(io, "depart=%d\nback=%d\n", A.depart, A.back);
     for (int i = 0; i < A.saved_count; i++) {
         SavedTrip *t = &A.saved[i];
         SDL_IOprintf(io, "saved=%s\t%d\t%d\t%u\t%s\n", t->region_id, t->days, t->origin, (unsigned)t->genres, t->date);
@@ -169,6 +179,8 @@ static void load_prefs(void) {
         else if (sscanf(line, "transport=%d", &v) == 1 && v >= 0 && v < TR_COUNT) A.transport = v;
         else if (sscanf(line, "mix=%d", &v) == 1 && v >= 0 && v <= 2) A.mix = v;
         else if (sscanf(line, "purposes=%u", &u) == 1) A.purposes = u;
+        else if (sscanf(line, "depart=%d", &v) == 1 && v >= 5 * 60 && v <= 22 * 60) A.depart = v;
+        else if (sscanf(line, "back=%d", &v) == 1 && v >= 7 * 60 && v <= 24 * 60) A.back = v;
         else if (SDL_strncmp(line, "saved=", 6) == 0 && A.saved_count < SAVED_MAX) {
             SavedTrip t;
             SDL_zero(t);
@@ -251,7 +263,9 @@ static void open_detail(int region, int days, int origin, uint32_t genres) {
     s->genres = genres;
     s->transport = A.transport;
     s->people = A.people;
-    engine_plan_by(region, days, origin, genres, s->transport, &s->plan);
+    s->depart = A.depart;
+    s->back = A.back;
+    engine_plan_at(region, days, origin, genres, s->transport, s->depart, s->back, &s->plan);
 }
 
 static void blur_field(void) {
@@ -297,12 +311,14 @@ static void trip_date(int which, int *month, int *day, int *wday) {
     if (wday) *wday = (w + add) % 7;
 }
 
-static void run_search(void) {
+/* text と気分の札 genres と、いまの条件で探して一覧を出す */
+static void run_search_with(const char *text, uint32_t genres) {
     blur_field();
     Query q;
     SDL_zero(q);
-    SDL_snprintf(q.text, sizeof q.text, "%s", A.query);
-    q.genres = A.genres | purpose_genres(A.purposes);
+    SDL_snprintf(q.text, sizeof q.text, "%s", text);
+    SDL_snprintf(A.result_text, sizeof A.result_text, "%s", text);
+    q.genres = genres | purpose_genres(A.purposes);
     q.days = A.days;
     q.origin = A.origin;
     trip_date(A.trip_day, &q.month, &q.day, NULL);
@@ -310,9 +326,13 @@ static void run_search(void) {
     q.budget = A.budget;
     q.transport = A.transport;
     q.mix = A.mix;
+    q.depart = A.depart;
+    q.back = A.back;
     engine_suggest(&q, &A.result);
     push(SCR_RESULTS);
 }
+
+static void run_search(void) { run_search_with(A.query, A.genres); }
 
 static void refresh_featured(void) {
     int key = A.origin * 10 + A.days;
@@ -325,6 +345,19 @@ static void refresh_featured(void) {
     q.month = A.month;
     q.day = A.day;
     engine_suggest(&q, &A.featured);
+    /* 気分の札の絵: その気分で一番に出るエリア（ほかの札と重ならないように） */
+    for (int i = 0; i < GENRE_COUNT; i++) {
+        Query g = q;
+        g.genres = GENRES[i].bit;
+        Result tmp;
+        engine_suggest(&g, &tmp);
+        A.mood_region[i] = tmp.count ? tmp.items[0].region : 0;
+        for (int k = 0; k < tmp.count; k++) {
+            int dup = 0;
+            for (int j = 0; j < i; j++) if (A.mood_region[j] == tmp.items[k].region) dup = 1;
+            if (!dup) { A.mood_region[i] = tmp.items[k].region; break; }
+        }
+    }
 }
 
 /* ----------------------------------------------------------------------
@@ -520,7 +553,7 @@ static void fx_keep(double sec) {
 
 /* ホームが見えていて、少し前に触った → 景色を動かす */
 static int ambient_active(void) {
-    return motion_on() && A.tab == TAB_SEARCH && !A.anim && top()->type == SCR_HOME &&
+    return motion_on() && !A.anim && (top()->type == SCR_HOME || top()->type == SCR_SEARCH) &&
            ui.now - A.last_input < AMBIENT_IDLE;
 }
 
@@ -799,64 +832,6 @@ static int hero_button(float x, float y, float w, const char *label, Color under
     return hit_fx(id, x, y, w, h);
 }
 
-/* 気分の札（app1 の「気分で探す」）。選ぶと、押した所から色が満ちていく */
-static float genre_chips(float y) {
-    float x = left(), cx = x, maxw = inner_w();
-    float h = fs(13.5f) * 1.45f + 18;
-    Color on_bg = ui.th.blue_soft, on_line = ui.th.dark ? hexc(0x5A3423) : hexc(0xF1D6C5);
-    for (int i = 0; i < GENRE_COUNT; i++) {
-        uint32_t bit = GENRES[i].bit;
-        int on = (A.genres & bit) != 0;
-        float w = text_width(FONT_BOLD, fs(13.5f), GENRES[i].label, -1) + 46;
-        if (cx + w > x + maxw && cx > x) { cx = x; y += h + 9; }
-        int p = ui_pressed(cx, y, w, h);
-        float t = A.chip_anim_bit == bit ? (float)((ui.now - A.chip_anim_t) / 0.42) : 1;
-        float e = ease3(t);
-        Color off_bg = p ? ui.th.card_press : ui.th.card;
-        /* ふちと地 */
-        Color line = on ? on_line : ui.th.sep, bg = on ? on_bg : off_bg;
-        if (t < 1) {
-            Color from_l = on ? ui.th.sep : on_line, from_b = on ? off_bg : on_bg;
-            ui_rrect(cx, y, w, h, h / 2, from_l);
-            ui_rrect(cx + 1, y + 1, w - 2, h - 2, h / 2 - 1, from_b);
-            ui_clip(cx, y, w, h);
-            ui_circle(cx + A.chip_anim_lx, y + A.chip_anim_ly, 4 + (w + h) * e, line);
-            ui_clip_end();
-            ui_clip(cx + 1, y + 1, w - 2, h - 2);
-            ui_circle(cx + A.chip_anim_lx, y + A.chip_anim_ly, 3 + (w + h) * e, bg);
-            ui_clip_end();
-            ui_round_mask(cx, y, w, h, h / 2, ui.th.bg);
-        } else {
-            ui_rrect(cx, y, w, h, h / 2, line);
-            ui_rrect(cx + 1, y + 1, w - 2, h - 2, h / 2 - 1, bg);
-        }
-        int show_on = t < 1 ? (e > 0.3f ? on : !on) : on;
-        Color fg = show_on ? ui.th.blue_text : ui.th.label2;
-        float ix = cx + 17, iy = y + h / 2;
-        if (show_on) {
-            float pop = t < 1 ? 1 + 0.5f * SDL_sinf(clamp01((e - 0.3f) / 0.7f) * 3.14159f) : 1;
-            ui_circle(ix, iy, 4 * pop, ui.th.blue);
-        } else {
-            ui_circle(ix, iy, 4, genre_color(bit));
-        }
-        text_draw(FONT_BOLD, fs(13.5f), cx + 29, y + (h - text_line_height(fs(13.5f))) / 2, fg, GENRES[i].label, -1);
-        A.chip_x[i] = cx; A.chip_y[i] = y;
-        if (ui_hit(cx, y, w, h)) {
-            A.genres ^= bit;
-            save_prefs();
-            if (motion_on()) {
-                A.chip_anim_bit = bit;
-                A.chip_anim_t = ui.now;
-                A.chip_anim_lx = ui.tx - cx;
-                A.chip_anim_ly = ui.ty - y;
-                fx_keep(0.45);
-            }
-        }
-        cx += w + 8;
-    }
-    return y + h;
-}
-
 /* 見出し（左に題、右にただし書き）。app1 と同じ太字 16 */
 static float design_caption(float y, const char *title, const char *note) {
     y += 22;
@@ -928,20 +903,12 @@ static float form_label(float x, float y, float w, const char *title, const char
     return y + fs(13) * 1.45f + 8;
 }
 
-static const int BUDGETS[5] = {0, 10000, 20000, 30000, 50000};
-static const char *const BUDGET_LABELS[5] = {"おまかせ", "1万円まで", "2万円まで", "3万円まで", "5万円まで"};
 static const int TRANSPORTS[5] = {TR_ANY, TR_TRANSIT, TR_CAR, TR_LOCAL, TR_AIR};
 static const char *const TRANSPORT_LABELS[5] = {"おまかせ", "電車・バス", "車", "普通列車のみ", "飛行機も使う"};
 
-/* こだわりの中身。draw = 0 なら高さだけ */
+/* こだわりの中身（まわる場所・気分・旅の目的）。draw = 0 なら高さだけ */
 static float trip_more(float x, float y, float w, int draw) {
     float cy = y;
-    cy = draw ? form_label(x, cy, w, "おもな移動手段", NULL) : cy + fs(13) * 1.45f + 8;
-    int ts = 0;
-    for (int i = 0; i < 5; i++) if (TRANSPORTS[i] == A.transport) ts = i;
-    int ts0 = ts;
-    cy = pick_chips(x, cy, w, TRANSPORT_LABELS, 5, &ts, NULL, "tr", draw) + 16;
-    if (ts != ts0) A.transport = TRANSPORTS[ts];
     cy = draw ? form_label(x, cy, w, "まわる場所", NULL) : cy + fs(13) * 1.45f + 8;
     if (draw) {
         static const char *const mix_labels[3] = {"定番中心", "バランス", "穴場多め"};
@@ -952,150 +919,477 @@ static float trip_more(float x, float y, float w, int draw) {
         }
     }
     cy += 34 + 16;
+    static const char *genre_labels[GENRE_COUNT];
+    for (int i = 0; i < GENRE_COUNT; i++) genre_labels[i] = GENRES[i].label;
+    cy = draw ? form_label(x, cy, w, "気分", "いくつでも") : cy + fs(13) * 1.45f + 8;
+    cy = pick_chips(x, cy, w, genre_labels, GENRE_COUNT, NULL, &A.genres, "gen", draw) + 16;
     cy = draw ? form_label(x, cy, w, "旅の目的", "いくつでも") : cy + fs(13) * 1.45f + 8;
     cy = pick_chips(x, cy, w, PURPOSE_LABELS, 5, NULL, &A.purposes, "pu", draw);
     return cy;
 }
 
-static float trip_form(float x, float y, float w) {
-    float r = 18, pad = 16, iw = w - pad * 2;
-    float h = A.form_h > 0 ? A.form_h : 520;
+/* ---- さがす（app1 の「今日の条件を教えてください」の画面） ---- */
+
+/* 白いカード（条件の画面のひとまとまり） */
+static void form_card(float x, float y, float w, float h) {
     card_shadow(x, y, w, h, 6, 0.9f);
-    ui_rrect(x, y, w, h, r, ui.th.sep);
-    ui_rrect(x + 1, y + 1, w - 2, h - 2, r - 1, ui.th.card);
-    float cy = y;
-    A.cond_x = x; A.cond_y = y; A.cond_w = w;
+    ui_rrect(x, y, w, h, 18, ui.th.sep);
+    ui_rrect(x + 1, y + 1, w - 2, h - 2, 17, ui.th.card);
+}
 
-    /* 出発地（押すと駅の一覧） */
-    {
-        float rh = 54;
-        unsigned id = fx_id("from", 0);
-        int p = ui_pressed(x, cy, w, rh);
-        if (p) { ui_rrect(x + 1, cy + 1, w - 2, rh - 1, r - 1, ui.th.card_press); ui_rect(x + 1, cy + r, w - 2, rh - r, ui.th.card_press); }
-        ripple_draw(id, x, cy, w, rh, r, ui.th.card, ui.th.blue);
-        ui_icon(ICON_PIN, x + pad, cy + rh / 2 - 9, 18, ui.th.blue_text);
-        text_draw(FONT_BOLD, fs(13), x + pad + 26, cy + (rh - text_line_height(fs(13))) / 2, ui.th.label, "出発地", -1);
-        ui_icon(ICON_CHEVRON_R, x + w - pad - 12, cy + rh / 2 - 7, 14, ui.th.label3);
-        char from[64];
-        SDL_snprintf(from, sizeof from, "%s", ORIGINS[A.origin].name);
-        text_draw_right(FONT_BOLD, fs(16), x + w - pad - 22, cy + (rh - text_line_height(fs(16))) / 2, ui.th.label, from);
-        if (hit_fx(id, x, cy, w, rh)) { blur_field(); push(SCR_ORIGIN); }
-        cy += rh;
-        ui_hairline(x + pad, cy, iw, ui.th.sep);
+/* 描いてみて分かった高さを覚える（次のフレームのカードの大きさ） */
+static void keep_height(int k, float h) {
+    if (SDL_fabsf(h - A.card_h[k]) > 0.5f) { A.card_h[k] = h; fx_keep(0.05); }
+}
+
+/* 「¥15,000」のように3けたごとに区切る */
+static void yen_full(int yen, char *buf, size_t n) {
+    char d[16], o[24];
+    int k = 0;
+    SDL_snprintf(d, sizeof d, "%d", yen);
+    int len = (int)SDL_strlen(d);
+    for (int i = 0; i < len && k < 22; i++) {
+        if (i && (len - i) % 3 == 0) o[k++] = ',';
+        o[k++] = d[i];
     }
+    o[k] = 0;
+    SDL_snprintf(buf, n, "¥%s", o);
+}
 
-    /* 出かける日 */
+static void clock_text(int min, char *buf, size_t n) { SDL_snprintf(buf, n, "%02d:%02d", min / 60, min % 60); }
+
+/* つまみ: 指で横に動かし始めたら、つかむ（縦に動かしたら、いつものように画面が動く） */
+static int slider_should_grab(float x, float y, float w, float h) {
+    return !A.slider_grab && ui.down && ui.dragging && !A.anim && !ui.blocked && ui.px >= x - 16 &&
+           ui.px <= x + w + 16 && ui.py >= y && ui.py <= y + h && ui.py >= ui.hit_min_y && ui.py <= ui.hit_max_y &&
+           SDL_fabsf(ui.mx - ui.px) > SDL_fabsf(ui.my - ui.py);
+}
+
+static void slider_take(int id) {
+    A.slider_grab = id;
+    top()->scroll = A.press_scroll;   /* つかむまでに少し動いた分を戻す */
+    top()->vel = 0;
+}
+
+static void slider_track(float x, float cy, float w, float a, float b) {
+    float th = 6;
+    ui_rrect(x - 3, cy - th / 2, w + 6, th, th / 2, ui.th.fill);
+    float x0 = x + w * a - 3, x1 = x + w * b + 3;
+    if (x1 - x0 > th) ui_rrect(x0, cy - th / 2, x1 - x0, th, th / 2, ui.th.blue);
+}
+
+static void slider_knob(float cx, float cy, int active) {
+    float r = active ? 15 : 13;
+    ui_soft_shadow(cx - r + 3, cy - r + 4, r * 2 - 6, r * 2 - 4, 6,
+                   ui.th.dark ? rgba(0, 0, 0, 160) : rgba(0x3C, 0x2A, 0x16, 50));
+    ui_circle(cx, cy, r, ui.th.sep);
+    ui_circle(cx, cy, r - 1, ui.th.dark ? hexc(0xF4EEE3) : rgba(255, 255, 255, 255));
+    ui_circle(cx, cy, active ? 5.5f : 4.5f, ui.th.blue);
+    if (active) ui_glow(cx, cy, r * 2.2f, color_alpha(ui.th.blue, 0.16f));
+}
+
+/* 出かける日と日程 */
+static float when_card(float x, float y, float w) {
+    float pad = 18, iw = w - pad * 2;
+    form_card(x, y, w, A.card_h[0] > 0 ? A.card_h[0] : 170);
+    float cy = y + 16;
+    static const char *const wd[7] = {"日", "月", "火", "水", "木", "金", "土"};
+    char when[48];
     {
-        cy += 14;
-        char when[48];
-        {
-            int m, d, wk;
-            static const char *const wd2[7] = {"日", "月", "火", "水", "木", "金", "土"};
-            trip_date(A.trip_day, &m, &d, &wk);
-            SDL_snprintf(when, sizeof when, "%d月%d日（%s）", m, d, wd2[wk]);
-        }
-        cy = form_label(x + pad, cy, iw, "出かける日", when);
-        char lb[4][32];
-        const char *labels[4];
-        static const char *const wd[7] = {"日", "月", "火", "水", "木", "金", "土"};
-        for (int i = 0; i < 4; i++) {
-            int m, d, wk;
-            trip_date(i, &m, &d, &wk);
-            if (i < 2) SDL_snprintf(lb[i], sizeof lb[i], "%s", i ? "明日" : "今日");
-            else SDL_snprintf(lb[i], sizeof lb[i], "%s曜 %d/%d", wd[wk], m, d);
-            labels[i] = lb[i];
-        }
-        cy = pick_chips(x + pad, cy, iw, labels, 4, &A.trip_day, NULL, "day", 1) + 14;
-        ui_hairline(x + pad, cy, iw, ui.th.sep);
+        int m, d, wk;
+        trip_date(A.trip_day, &m, &d, &wk);
+        SDL_snprintf(when, sizeof when, "%d月%d日（%s）", m, d, wd[wk]);
     }
-
-    /* 日程 */
-    {
-        cy += 14;
-        cy = form_label(x + pad, cy, iw, "日程", NULL);
-        static const char *const day_labels[] = {"日帰り", "1泊2日", "2泊以上"};
-        int sel = A.days - 1;
-        if (segmented_anim(x + pad, cy, iw, day_labels, 3, &sel, &A.days_thumb, ui.th.fill)) {
-            A.days = sel + 1;
-            save_prefs();
-        }
-        cy += 34 + 14;
-        ui_hairline(x + pad, cy, iw, ui.th.sep);
+    cy = form_label(x + pad, cy, iw, "出かける日", when);
+    char lb[4][32];
+    const char *labels[4];
+    for (int i = 0; i < 4; i++) {
+        int m, d, wk;
+        trip_date(i, &m, &d, &wk);
+        if (i < 2) SDL_snprintf(lb[i], sizeof lb[i], "%s", i ? "明日" : "今日");
+        else SDL_snprintf(lb[i], sizeof lb[i], "%s曜 %d/%d", wd[wk], m, d);
+        labels[i] = lb[i];
     }
-
-    /* 人数 */
-    {
-        float rh = 58;
-        text_draw(FONT_BOLD, fs(13), x + pad, cy + (rh - text_line_height(fs(13))) / 2, ui.th.label, "人数", -1);
-        stepper(x + w - pad, cy + rh / 2, &A.people, 1, 6);
-        cy += rh;
-        ui_hairline(x + pad, cy, iw, ui.th.sep);
+    cy = pick_chips(x + pad, cy, iw, labels, 4, &A.trip_day, NULL, "day", 1) + 14;
+    ui_hairline(x + pad, cy, iw, ui.th.sep);
+    cy += 14;
+    cy = form_label(x + pad, cy, iw, "日程", NULL);
+    static const char *const day_labels[] = {"日帰り", "1泊2日", "2泊以上"};
+    int sel = A.days - 1;
+    if (segmented_anim(x + pad, cy, iw, day_labels, 3, &sel, &A.days_thumb, ui.th.fill)) {
+        A.days = sel + 1;
+        save_prefs();
     }
-
-    /* 予算（ひとり） */
-    {
-        cy += 14;
-        cy = form_label(x + pad, cy, iw, "予算のめやす（ひとり）", "交通・宿・食事・入場の合計");
-        int bs = 0;
-        for (int i = 0; i < 5; i++) if (BUDGETS[i] == A.budget) bs = i;
-        int bs0 = bs;
-        cy = pick_chips(x + pad, cy, iw, BUDGET_LABELS, 5, &bs, NULL, "bud", 1) + 14;
-        if (bs != bs0) A.budget = BUDGETS[bs];
-        ui_hairline(x + pad, cy, iw, ui.th.sep);
-    }
-
-    /* こだわり（移動手段・まわる場所・旅の目的）。押すと開く */
-    {
-        float rh = 54;
-        unsigned id = fx_id("more", 0);
-        int p = ui_pressed(x, cy, w, rh);
-        if (p) ui_rect(x + 1, cy, w - 2, rh, ui.th.card_press);
-        ripple_draw(id, x, cy, w, rh, 0, ui.th.card, ui.th.blue);
-        float ix = x + pad + 2, iy = cy + rh / 2;
-        ui_line(ix, iy - 5, ix + 13, iy - 5, 1.7f, ui.th.blue);
-        ui_line(ix + 2.5f, iy, ix + 10.5f, iy, 1.7f, ui.th.blue);
-        ui_line(ix + 4.5f, iy + 5, ix + 8.5f, iy + 5, 1.7f, ui.th.blue);
-        text_draw(FONT_BOLD, fs(13), x + pad + 26, cy + (rh - text_line_height(fs(13))) / 2, ui.th.label, "こだわり", -1);
-        /* 今の選び方の要約 */
-        char sum[128] = "";
-        int ts = 0;
-        for (int i = 0; i < 5; i++) if (TRANSPORTS[i] == A.transport) ts = i;
-        int parts = 0;
-        if (A.transport != TR_ANY) { SDL_strlcat(sum, TRANSPORT_LABELS[ts], sizeof sum); parts++; }
-        if (A.mix != MIX_BALANCE) { if (parts++) SDL_strlcat(sum, "・", sizeof sum); SDL_strlcat(sum, A.mix == MIX_FAMOUS ? "定番中心" : "穴場多め", sizeof sum); }
-        for (int i = 0; i < 5; i++)
-            if (A.purposes & (1u << i)) { if (parts++) SDL_strlcat(sum, "・", sizeof sum); SDL_strlcat(sum, PURPOSE_LABELS[i], sizeof sum); }
-        const char *act = A.more_open ? "閉じる" : parts ? sum : "移動・まわる場所・目的";
-        float aw = w - pad * 2 - 26 - text_width(FONT_BOLD, fs(13), "こだわり", -1) - 20;
-        if (text_width(FONT_REGULAR, fs(13), act, -1) > aw) act = A.more_open ? "閉じる" : "変更";
-        text_draw_right(A.more_open ? FONT_BOLD : FONT_REGULAR, fs(13), x + w - pad, cy + (rh - text_line_height(fs(13))) / 2,
-                        A.more_open || !parts ? ui.th.blue_text : ui.th.label2, act);
-        A.cond_y = cy; A.cond_h = rh;
-        if (hit_fx(id, x, cy, w, rh)) { A.more_open = !A.more_open; fx_keep(0.4); }
-        cy += rh;
-
-        float target = A.more_open ? 1.0f : 0.0f;
-        if (!motion_on()) A.more_t = target;
-        float dd = target - A.more_t;
-        A.more_t += dd * (1 - SDL_expf(-A.frame_dt * 14));
-        if (SDL_fabsf(dd) > 0.003f) fx_keep(0.05);
-        else A.more_t = target;
-        float e = smooth(A.more_t);
-        float inner = trip_more(x + pad, 0, iw, 0) + 18;
-        float panel = (inner + 1) * e;
-        if (e > 0.01f) {
-            ui_clip(x, cy, w, panel);
-            float py = cy - (1 - e) * 24;
-            ui_hairline(x + pad, py, iw, ui.th.sep);
-            trip_more(x + pad, py + 14, iw, 1);
-            ui_clip_end();
-        }
-        cy += panel;
-    }
-    cy += 2;
-    float nh = cy - y;
-    if (SDL_fabsf(nh - A.form_h) > 0.5f) { A.form_h = nh; fx_keep(0.05); }
+    cy += 34 + 18;
+    keep_height(0, cy - y);
     return cy;
+}
+
+#define BUDGET_STOP_N 11
+static const int BUDGET_STOPS[BUDGET_STOP_N] = {3000, 5000, 8000, 10000, 15000, 20000, 25000, 30000, 40000, 50000, 0};
+
+static int budget_stop_index(void) {
+    if (A.budget <= 0) return BUDGET_STOP_N - 1;
+    int best = 0, bd = 1 << 30;
+    for (int i = 0; i < BUDGET_STOP_N - 1; i++) {
+        int d = SDL_abs(BUDGET_STOPS[i] - A.budget);
+        if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+}
+
+/* いまの条件で、予算に収まるエリアの数（条件を変えたときだけ数え直す） */
+static int budget_fit_count(void) {
+    int key = ((A.origin * 4 + A.days) * 8 + A.people) * 8 + A.transport;
+    if (key != A.fit_key || A.budget != A.fit_budget) {
+        A.fit_key = key;
+        A.fit_budget = A.budget;
+        int n = 0;
+        for (int r = 0; r < REGION_COUNT; r++) {
+            Cost c;
+            engine_cost(r, A.origin, A.days, A.people, A.transport, &c);
+            if (A.budget <= 0 || c.total <= A.budget) n++;
+        }
+        A.fit_count = n;
+    }
+    return A.fit_count;
+}
+
+/* 予算（app1 の大きな「¥15,000」とつまみ） */
+static float budget_card(float x, float y, float w) {
+    float pad = 18;
+    form_card(x, y, w, A.card_h[1] > 0 ? A.card_h[1] : 200);
+    float cy = y + 16;
+    char dl[16], head[64];
+    days_label(A.days, dl, sizeof dl);
+    SDL_snprintf(head, sizeof head, "予算 ／ ひとり・%s", dl);
+    text_draw(FONT_BOLD, fs(12.5f), x + pad, cy, ui.th.label2, head, -1);
+    text_draw_right(FONT_REGULAR, fs(11.5f), x + w - pad, cy + 1, ui.th.label2, "交通・宿・食事・入場の合計");
+    cy += fs(12.5f) * 1.5f + 2;
+
+    /* 大きな金額。変えた瞬間に少し浮く */
+    float bt = motion_on() ? (float)((ui.now - A.budget_t) / 0.26) : 1;
+    float lift = bt < 1 ? SDL_sinf(clamp01(bt) * 3.14159f) * 3 : 0;
+    float big = text_line_height(fs(34));
+    if (bt < 1) fx_keep(0.05);
+    if (A.budget > 0) {
+        char yen[24];
+        yen_full(A.budget, yen, sizeof yen);
+        float ex = text_draw(FONT_BOLD, fs(34), x + pad, cy - lift, ui.th.label, yen, -1);
+        text_draw(FONT_BOLD, fs(14), ex + 6, cy + big - text_line_height(fs(14)) - 5, ui.th.label2, "まで", -1);
+    } else {
+        text_draw(FONT_BOLD, fs(28), x + pad, cy + (big - text_line_height(fs(28))) / 2 - lift, ui.th.label, "上限なし", -1);
+    }
+    cy += big + 12;
+
+    /* つまみ */
+    float sx = x + pad + 8, sw = w - pad * 2 - 16, scy = cy + 12;
+    int idx = budget_stop_index();
+    float target = (float)idx / (BUDGET_STOP_N - 1);
+    if (slider_should_grab(sx, scy - 22, sw, 44)) slider_take(1);
+    int set = -1;
+    if (A.slider_grab == 1 && ui.down) {
+        A.budget_knob = clamp01((ui.mx - sx) / sw);
+        set = (int)SDL_roundf(A.budget_knob * (BUDGET_STOP_N - 1));
+        fx_keep(0.1);
+    } else {
+        if (ui_hit(sx - 16, scy - 22, sw + 32, 44)) set = (int)SDL_roundf(clamp01((ui.tx - sx) / sw) * (BUDGET_STOP_N - 1));
+        if (A.budget_knob < 0 || !motion_on()) A.budget_knob = target;
+        float d = target - A.budget_knob;
+        A.budget_knob += d * (1 - SDL_expf(-A.frame_dt * 18));
+        if (SDL_fabsf(d) > 0.002f) fx_keep(0.05);
+        else A.budget_knob = target;
+    }
+    if (set >= 0 && BUDGET_STOPS[set] != A.budget) {
+        A.budget = BUDGET_STOPS[set];
+        A.budget_t = ui.now;
+        save_prefs();
+    }
+    slider_track(sx, scy, sw, 0, A.budget_knob);
+    for (int i = 1; i < BUDGET_STOP_N - 1; i++) {
+        float tx = sx + sw * (float)i / (BUDGET_STOP_N - 1);
+        if (tx > sx + sw * A.budget_knob + 6) ui_circle(tx, scy, 1.6f, ui.th.label3);
+    }
+    slider_knob(sx + sw * A.budget_knob, scy, A.slider_grab == 1);
+    cy = scy + 20;
+    text_draw(FONT_REGULAR, fs(11), sx - 8, cy, ui.th.label2, "¥3,000", -1);
+    text_draw_right(FONT_REGULAR, fs(11), sx + sw + 8, cy, ui.th.label2, "¥50,000+");
+    cy += fs(11) * 1.5f + 12;
+
+    /* この予算で行ける所（数で示す） */
+    ui_hairline(x + pad, cy, w - pad * 2, ui.th.sep);
+    cy += 12;
+    int fit = budget_fit_count();
+    char cnt[48];
+    SDL_snprintf(cnt, sizeof cnt, "%d", fit);
+    text_draw(FONT_REGULAR, fs(12.5f), x + pad, cy + 2, ui.th.label2, "予算に収まる行き先", -1);
+    float rx = x + w - pad;
+    char tot[32];
+    SDL_snprintf(tot, sizeof tot, " / %d エリア", REGION_COUNT);
+    float tw = text_width(FONT_REGULAR, fs(12.5f), tot, -1);
+    text_draw_right(FONT_REGULAR, fs(12.5f), rx, cy + 2, ui.th.label2, tot);
+    text_draw_right(FONT_BOLD, fs(16), rx - tw, cy - 1, ui.th.blue_text, cnt);
+    cy += fs(16) * 1.4f + 6;
+    float bw = w - pad * 2, frac = (float)fit / (float)REGION_COUNT;
+    ui_rrect(x + pad, cy, bw, 4, 2, ui.th.fill);
+    if (frac > 0.01f) ui_rrect(x + pad, cy, bw * frac, 4, 2, color_alpha(ui.th.blue, 0.7f));
+    cy += 4 + 16;
+    keep_height(1, cy - y);
+    return cy;
+}
+
+#define T_MIN (5 * 60)
+#define T_MAX (24 * 60)
+#define T_GAP 120
+
+/* 出発と帰宅（app1 の「出発 07:00 ── 帰宅 21:00」と「使える時間」） */
+static float time_card(float x, float y, float w) {
+    float pad = 18;
+    form_card(x, y, w, A.card_h[2] > 0 ? A.card_h[2] : 190);
+    float cy = y + 16;
+    int daytrip = A.days == DAYS_DAYTRIP;
+    text_draw(FONT_BOLD, fs(12.5f), x + pad, cy, ui.th.label2, daytrip ? "出発" : "1日目の出発", -1);
+    text_draw_right(FONT_BOLD, fs(12.5f), x + w - pad, cy, ui.th.label2, daytrip ? "帰宅" : "最終日の帰宅");
+    cy += fs(12.5f) * 1.5f + 2;
+    char a[16], b[16];
+    clock_text(A.depart, a, sizeof a);
+    clock_text(A.back, b, sizeof b);
+    float lh = text_line_height(fs(30));
+    float ax = text_draw(FONT_BOLD, fs(30), x + pad, cy, A.slider_grab == 2 ? ui.th.blue_text : ui.th.label, a, -1);
+    float bw = text_width(FONT_BOLD, fs(30), b, -1);
+    text_draw_right(FONT_BOLD, fs(30), x + w - pad, cy, A.slider_grab == 3 ? ui.th.blue_text : ui.th.label, b);
+    float lx0 = ax + 14, lx1 = x + w - pad - bw - 14, ly = cy + lh / 2;
+    if (lx1 - lx0 > 48) {
+        for (float dx = lx0; dx < lx1; dx += 7) ui_line(dx, ly, dx + 3.5f < lx1 ? dx + 3.5f : lx1, ly, 1.6f, ui.th.label3);
+        float mx = (lx0 + lx1) / 2;
+        ui_circle(mx, ly, 14, ui.th.card);
+        ui_circle(mx, ly, 13, ui.th.blue_soft);
+        ui_icon(ICON_TRAIN, mx - 8, ly - 8, 16, ui.th.blue_text);
+    }
+    cy += lh + 12;
+
+    /* 二つのつまみ（30分ごと） */
+    float sx = x + pad + 8, sw = w - pad * 2 - 16, scy = cy + 12, span = (float)(T_MAX - T_MIN);
+    float ta = (float)(A.depart - T_MIN) / span, tb = (float)(A.back - T_MIN) / span;
+    if (slider_should_grab(sx, scy - 22, sw, 44))
+        slider_take(SDL_fabsf(ui.px - (sx + sw * ta)) <= SDL_fabsf(ui.px - (sx + sw * tb)) ? 2 : 3);
+    int which = 0, v = 0;
+    if ((A.slider_grab == 2 || A.slider_grab == 3) && ui.down) {
+        which = A.slider_grab;
+        v = T_MIN + (int)SDL_roundf(clamp01((ui.mx - sx) / sw) * span / 30) * 30;
+        fx_keep(0.1);
+    } else if (ui_hit(sx - 16, scy - 22, sw + 32, 44)) {
+        float t = clamp01((ui.tx - sx) / sw);
+        which = SDL_fabsf(t - ta) <= SDL_fabsf(t - tb) ? 2 : 3;
+        v = T_MIN + (int)SDL_roundf(t * span / 30) * 30;
+    }
+    if (which == 2) {
+        if (v > A.back - T_GAP) v = A.back - T_GAP;
+        if (v != A.depart) { A.depart = v; save_prefs(); }
+    } else if (which == 3) {
+        if (v < A.depart + T_GAP) v = A.depart + T_GAP;
+        if (v != A.back) { A.back = v; save_prefs(); }
+    }
+    ta = (float)(A.depart - T_MIN) / span;
+    tb = (float)(A.back - T_MIN) / span;
+    slider_track(sx, scy, sw, ta, tb);
+    slider_knob(sx + sw * ta, scy, A.slider_grab == 2);
+    slider_knob(sx + sw * tb, scy, A.slider_grab == 3);
+    cy = scy + 20;
+    static const int marks[4] = {6, 12, 18, 24};
+    for (int i = 0; i < 4; i++) {
+        char hb[8];
+        SDL_snprintf(hb, sizeof hb, "%d時", marks[i]);
+        float mx = sx + sw * (float)(marks[i] * 60 - T_MIN) / span;
+        text_draw_center(FONT_REGULAR, fs(11), mx, cy, ui.th.label2, hb);
+    }
+    cy += fs(11) * 1.5f + 12;
+
+    /* 使える時間（app1 の札） */
+    int avail = A.back - A.depart;
+    char hh[24], pill[128];
+    if (avail % 60) SDL_snprintf(hh, sizeof hh, "%d時間%d分", avail / 60, avail % 60);
+    else SDL_snprintf(hh, sizeof hh, "%d時間", avail / 60);
+    if (daytrip) {
+        const char *adv = avail >= 12 * 60 ? "遠くまで日帰りできる" : avail >= 9 * 60 ? "日帰り向き"
+                        : avail >= 6 * 60 ? "近場なら日帰り" : "近場をさくっと";
+        SDL_snprintf(pill, sizeof pill, "使える時間 %s ・ %s", hh, adv);
+    } else {
+        SDL_snprintf(pill, sizeof pill, "最終日は %s に帰り着くよう回ります", b);
+    }
+    float pw = text_width(FONT_BOLD, fs(12.5f), pill, -1) + 44, ph = fs(12.5f) * 1.45f + 14;
+    if (pw > w - pad * 2) pw = w - pad * 2;
+    ui_rrect(x + pad, cy, pw, ph, ph / 2, ui.th.blue_soft);
+    ui_icon(ICON_CLOCK, x + pad + 12, cy + ph / 2 - 7, 14, ui.th.blue_text);
+    text_draw(FONT_BOLD, fs(12.5f), x + pad + 32, cy + (ph - text_line_height(fs(12.5f))) / 2, ui.th.blue_text, pill, -1);
+    cy += ph + 18;
+    keep_height(2, cy - y);
+    return cy;
+}
+
+/* 一覧の行の押した色（上下の角だけ丸める） */
+static void row_press(float x, float y, float w, float h, int first, int last, Color c) {
+    float r = 17;
+    if (first && last) ui_rrect(x + 1, y + 1, w - 2, h - 2, r, c);
+    else if (first) { ui_rrect(x + 1, y + 1, w - 2, h - 1, r, c); ui_rect(x + 1, y + r, w - 2, h - r, c); }
+    else if (last) { ui_rrect(x + 1, y, w - 2, h - 1, r, c); ui_rect(x + 1, y, w - 2, r, c); }
+    else ui_rect(x + 1, y, w - 2, h, c);
+}
+
+/* 出発地・移動手段・人数（app1 の一覧の行） */
+static float list_card(float x, float y, float w) {
+    float pad = 18, rh = 56;
+    form_card(x, y, w, rh * 3);
+    static const char *const titles[3] = {"出発地", "移動手段", "人数"};
+    static const int icons[3] = {ICON_PIN, ICON_TRAIN, ICON_WALK};
+    int ts = 0;
+    for (int i = 0; i < 5; i++) if (TRANSPORTS[i] == A.transport) ts = i;
+    for (int i = 0; i < 3; i++) {
+        float ry = y + rh * (float)i, ty = ry + (rh - text_line_height(fs(15))) / 2;
+        unsigned id = fx_id("row", i);
+        if (i < 2) {
+            if (ui_pressed(x, ry, w, rh)) row_press(x, ry, w, rh, i == 0, 0, ui.th.card_press);
+            ripple_draw(id, x, ry, w, rh, i == 0 ? 17 : 0, ui.th.card, ui.th.blue);
+        }
+        ui_rrect(x + pad - 2, ry + rh / 2 - 15, 30, 30, 9, ui.th.blue_soft);
+        ui_icon(icons[i], x + pad + 4, ry + rh / 2 - 9, 18, ui.th.blue_text);
+        text_draw(FONT_REGULAR, fs(15), x + pad + 40, ty, ui.th.label, titles[i], -1);
+        if (i < 2) {
+            const char *val = i == 0 ? ORIGINS[A.origin].name : TRANSPORT_LABELS[ts];
+            ui_icon(ICON_CHEVRON_R, x + w - pad - 12, ry + rh / 2 - 7, 14, ui.th.label3);
+            text_draw_right(FONT_BOLD, fs(15), x + w - pad - 22, ty, ui.th.label2, val);
+            if (hit_fx(id, x, ry, w, rh)) {
+                blur_field();
+                Screen *s = push(i == 0 ? SCR_ORIGIN : SCR_PICK);
+                s->region = 0;
+            }
+        } else {
+            stepper(x + w - pad, ry + rh / 2, &A.people, 1, 6);
+        }
+        if (i < 2) ui_hairline(x + pad + 40, ry + rh - 1.0f / ui.scale, w - pad - 40, ui.th.sep);
+    }
+    return y + rh * 3;
+}
+
+/* こだわり（まわる場所・気分・旅の目的）。押すと開く */
+static float more_card(float x, float y, float w) {
+    float pad = 18, iw = w - pad * 2, rh = 56;
+    form_card(x, y, w, A.card_h[3] > 0 ? A.card_h[3] : rh);
+    float cy = y;
+    unsigned id = fx_id("more", 0);
+    if (ui_pressed(x, cy, w, rh)) row_press(x, cy, w, rh, 1, !A.more_open && A.more_t < 0.01f, ui.th.card_press);
+    ripple_draw(id, x, cy, w, rh, 17, ui.th.bg, ui.th.blue);
+    ui_rrect(x + pad - 2, cy + rh / 2 - 15, 30, 30, 9, ui.th.blue_soft);
+    ui_icon(ICON_SLIDERS, x + pad + 4, cy + rh / 2 - 9, 18, ui.th.blue_text);
+    text_draw(FONT_REGULAR, fs(15), x + pad + 40, cy + (rh - text_line_height(fs(15))) / 2, ui.th.label, "こだわり", -1);
+    /* 今の選び方の要約 */
+    char sum[160] = "";
+    int parts = 0;
+    if (A.mix != MIX_BALANCE) { SDL_strlcat(sum, A.mix == MIX_FAMOUS ? "定番中心" : "穴場多め", sizeof sum); parts++; }
+    for (int i = 0; i < GENRE_COUNT; i++)
+        if (A.genres & GENRES[i].bit) { if (parts++) SDL_strlcat(sum, "・", sizeof sum); SDL_strlcat(sum, GENRES[i].label, sizeof sum); }
+    for (int i = 0; i < 5; i++)
+        if (A.purposes & (1u << i)) { if (parts++) SDL_strlcat(sum, "・", sizeof sum); SDL_strlcat(sum, PURPOSE_LABELS[i], sizeof sum); }
+    const char *act = A.more_open ? "閉じる" : parts ? sum : "まわる場所・気分・目的";
+    float aw = w - pad * 2 - 40 - text_width(FONT_REGULAR, fs(15), "こだわり", -1) - 16;
+    if (text_width(FONT_REGULAR, fs(13), act, -1) > aw) act = A.more_open ? "閉じる" : "変更";
+    text_draw_right(A.more_open ? FONT_BOLD : FONT_REGULAR, fs(13), x + w - pad, cy + (rh - text_line_height(fs(13))) / 2,
+                    A.more_open || !parts ? ui.th.blue_text : ui.th.label2, act);
+    A.cond_x = x; A.cond_y = cy; A.cond_w = w; A.cond_h = rh;
+    if (hit_fx(id, x, cy, w, rh)) { A.more_open = !A.more_open; fx_keep(0.4); }
+    cy += rh;
+
+    float target = A.more_open ? 1.0f : 0.0f;
+    if (!motion_on()) A.more_t = target;
+    float dd = target - A.more_t;
+    A.more_t += dd * (1 - SDL_expf(-A.frame_dt * 14));
+    if (SDL_fabsf(dd) > 0.003f) fx_keep(0.05);
+    else A.more_t = target;
+    float e = smooth(A.more_t);
+    float inner = trip_more(x + pad, 0, iw, 0) + 18;
+    float panel = (inner + 1) * e;
+    if (e > 0.01f) {
+        ui_clip(x, cy, w, panel);
+        float py = cy - (1 - e) * 24;
+        ui_hairline(x + pad, py, iw, ui.th.sep);
+        trip_more(x + pad, py + 14, iw, 1);
+        ui_clip_end();
+    }
+    cy += panel;
+    keep_height(3, cy - y);
+    return cy;
+}
+
+/* 移動手段を選ぶ画面 */
+static float scr_pick(Screen *s, float y) {
+    (void)s;
+    y = large_title(y, "移動手段", "行き先までの時間と費用を、この乗り物で考えます。");
+    for (int i = 0; i < 5; i++) {
+        if (list_row(left(), y, inner_w(), 50, TRANSPORT_LABELS[i], NULL, 0, TRANSPORTS[i] == A.transport, i == 0, i == 4)) {
+            A.transport = TRANSPORTS[i];
+            save_prefs();
+            pop();
+        }
+        y += 50;
+    }
+    y = footnote(y, "おまかせなら、距離に合わせて電車・新幹線・飛行機から選びます。");
+    return y;
+}
+
+/* 条件の画面。下に「旅行先をさがす」を浮かべる（draw_screen で描く） */
+static float scr_search(Screen *s, float y) {
+    (void)s;
+    float x = left(), w = inner_w();
+    y += 4;
+    {
+        float e = reveal(0), d = 10 * (1 - e);
+        const char *eb = A.trip_day == 0 ? "TODAY’S TRIP" : A.trip_day == 1 ? "TOMORROW’S TRIP" : "WEEKEND TRIP";
+        spaced_text(FONT_BOLD, fs(11.5f), x, y + d, color_alpha(ui.th.blue_text, e), eb, fs(11.5f) * 0.16f);
+        y += fs(11.5f) * 1.75f;
+        text_draw(FONT_BOLD, fs(24), x, y + d, color_alpha(ui.th.label, e), "旅の条件を教えてください", -1);
+        y += fs(24) * 1.45f + 14;
+    }
+    {
+        float e = reveal(0.06f), d = 12 * (1 - e), y0 = y + d;
+        float cy = search_field(x, y0, w) + 10;
+        const char *ex[3];
+        int n = season_examples(ex);
+        float exx = x;
+        for (int i = 0; i < n; i++) {
+            float ew = text_width(FONT_BOLD, fs(12), ex[i], -1) + 24, eh = 30;
+            if (exx + ew > x + w) break;
+            unsigned id = fx_id(ex[i], 1);
+            int p = ui_pressed(exx, cy, ew, eh);
+            ui_rrect(exx, cy, ew, eh, eh / 2, ui.th.sep);
+            ui_rrect(exx + 1, cy + 1, ew - 2, eh - 2, eh / 2 - 1, p ? ui.th.card_press : ui.th.fill);
+            ripple_draw(id, exx, cy, ew, eh, eh / 2, ui.th.bg, ui.th.blue);
+            text_draw_center(FONT_BOLD, fs(12), exx + ew / 2, cy + (eh - text_line_height(fs(12))) / 2, ui.th.label2, ex[i]);
+            if (hit_fx(id, exx, cy, ew, eh)) {
+                SDL_snprintf(A.query, sizeof A.query, "%s", ex[i]);
+                A.composing[0] = 0;
+                A.focused = 1;
+                SDL_StartTextInput(A.win);
+            }
+            exx += ew + 8;
+        }
+        cy += 30 + 16;
+        reveal_veil(e, x, y0, w, cy - y0);
+        y = cy - d;
+    }
+    for (int k = 0; k < 5; k++) {
+        float e = reveal(0.12f + 0.06f * (float)k), d = 16 * (1 - e), y0 = y + d, cy = y0;
+        switch (k) {
+        case 0: cy = when_card(x, y0, w); break;
+        case 1: A.budget_y = y0; cy = budget_card(x, y0, w); break;
+        case 2: A.time_y = y0; cy = time_card(x, y0, w); break;
+        case 3: cy = list_card(x, y0, w); break;
+        case 4: cy = more_card(x, y0, w); break;
+        }
+        reveal_veil(e, x, y0, w, cy - y0);
+        y = cy - d + 12;
+    }
+    y = footnote(y, "入れた内容は端末の中だけ。通信しないときも、同じように行き先を考えます。");
+    return y + 10;
 }
 
 /* 大きなおすすめのカード（app1 の「今週末のおすすめ」）。絵の上に地名と片道の時間。
@@ -1153,10 +1447,10 @@ static float featured_card(float y, const Suggestion *sg, float scroll) {
 }
 
 /* 小さな行き先の行（app1 の「近場の日帰り」）: 左に絵、右に県・名前・片道 */
-static float nearby_row(float y, const Suggestion *sg) {
+static float nearby_row(float y, const Suggestion *sg, int days, int origin, uint32_t genres, int k) {
     const Region *rg = &REGIONS[sg->region];
     float x = left(), w = inner_w(), h = 100, r = 18, th = 78;
-    unsigned id = fx_id(rg->id, 4);
+    unsigned id = fx_id(rg->id, k);
     int p = ui_pressed(x, y, w, h);
     card_shadow(x, y, w, h, p ? 2 : 6, 0.9f);
     ui_rrect(x, y, w, h, r, ui.th.sep);
@@ -1180,7 +1474,7 @@ static float nearby_row(float y, const Suggestion *sg) {
     ui_icon(ICON_CLOCK, tx, ty + 1, 13, ui.th.blue_text);
     text_draw(FONT_REGULAR, fs(12), tx + 17, ty, ui.th.label2, line, -1);
     ui_icon(ICON_CHEVRON_R, x + w - 26, y + h / 2 - 7, 14, ui.th.label3);
-    if (hit_fx(id, x, y, w, h)) open_detail(sg->region, A.days, A.origin, A.genres);
+    if (hit_fx(id, x, y, w, h)) open_detail(sg->region, days, origin, genres);
     return y + h;
 }
 
@@ -1268,91 +1562,253 @@ static float region_card(float y, const Suggestion *sg, int rank, int compact) {
     return y + h;
 }
 
+/* ------------------------------------------------------------------ */
+/* 画面: ホーム（app1 の「今週末の提案」。ほかの旅行アプリと同じく、     */
+/* 上に探す入口、気分の一覧、大きなおすすめ、近場、季節、保存した旅）      */
+/* ------------------------------------------------------------------ */
+
+/* 一つのタブへ移る。focus なら、さがすの入力欄を開く */
+static void switch_tab(int tab) {
+    blur_field();
+    A.tab = tab;
+    A.tab_t = ui.now;
+    A.anim = 0;
+    if (cur_stack()->depth == 1 && (tab == TAB_HOME || tab == TAB_SEARCH)) { A.home_enter = ui.now; fx_keep(1.0); }
+}
+
+static void go_search(int focus) {
+    A.tabs[TAB_SEARCH].depth = 1;
+    switch_tab(TAB_SEARCH);
+    if (focus) {
+        A.tabs[TAB_SEARCH].s[0].scroll = 0;
+        A.tabs[TAB_SEARCH].s[0].vel = 0;
+        A.focused = 1;
+        SDL_StartTextInput(A.win);
+    }
+}
+
+/* 小さな行き先のカード（季節の欄の2列） */
+static float mini_card(float x, float y, float w, const Suggestion *sg) {
+    const Region *rg = &REGIONS[sg->region];
+    float art = w * 0.70f, r = 16;
+    float h = art + 10 + fs(15) * 1.4f + fs(12) * 1.5f + 12;
+    unsigned id = fx_id(rg->id, 6);
+    int p = ui_pressed(x, y, w, h);
+    card_shadow(x, y, w, h, p ? 2 : 7, 1.0f);
+    ui_rrect(x, y, w, h, r, ui.th.sep);
+    ui_rrect(x + 1, y + 1, w - 2, h - 2, r - 1, p ? ui.th.card_press : ui.th.card);
+    ui_clip(x + 1, y + 1, w - 2, art);
+    draw_postcard(x + 1, y + 1, w - 2, art, sg->region);
+    ui_clip_end();
+    ui_round_mask(x, y, w, h, r, ui.th.bg);
+    ripple_draw(id, x, y, w, h, r, ui.th.bg, ui.th.blue);
+    float cy = y + art + 10;
+    text_draw(FONT_BOLD, fs(15), x + 12, cy, ui.th.label, rg->name, -1);
+    cy += fs(15) * 1.4f;
+    char tbuf[32], line[64];
+    engine_format_minutes(sg->minutes, tbuf, sizeof tbuf);
+    SDL_snprintf(line, sizeof line, "%s ・ 片道 %s", rg->pref, tbuf);
+    if (text_width(FONT_REGULAR, fs(12), line, -1) > w - 24) SDL_snprintf(line, sizeof line, "片道 %s", tbuf);
+    text_draw(FONT_REGULAR, fs(12), x + 12, cy, ui.th.label2, line, -1);
+    if (hit_fx(id, x, y, w, h)) open_detail(sg->region, A.days, A.origin, A.genres);
+    return y + h;
+}
+
+/* 気分の絵の札（3列）。押すと、その気分ですぐに探す */
+static float mood_grid(float y) {
+    float x = left(), w = inner_w(), gap = 10;
+    int cols = 3;
+    float tw = (w - gap * (float)(cols - 1)) / (float)cols, th = tw * 0.74f, r = 16;
+    Color white = rgba(0xFF, 0xFF, 0xFF, 255);
+    for (int i = 0; i < GENRE_COUNT; i++) {
+        float tx = x + (tw + gap) * (float)(i % cols), ty = y + (th + gap) * (float)(i / cols);
+        float e = reveal(0.16f + 0.035f * (float)i), d = 10 * (1 - e);
+        ty += d;
+        unsigned id = fx_id(GENRES[i].label, 9);
+        int p = ui_pressed(tx, ty, tw, th);
+        float sink = p ? 2 : 0;
+        card_shadow(tx, ty, tw, th, p ? 2 : 6, 0.9f);
+        float cx = tx + sink, cy = ty + sink, cw = tw - 2 * sink, ch = th - 2 * sink;
+        ui_clip(cx, cy, cw, ch);
+        draw_postcard(cx, cy, cw, ch, A.mood_region[i]);
+        ui_vgradient(cx, cy + ch * 0.35f, cw, ch * 0.65f, rgba(0x12, 0x18, 0x14, 0), rgba(0x12, 0x18, 0x14, 200));
+        ui_clip_end();
+        ui_round_mask(cx, cy, cw, ch, r, ui.th.bg);
+        ripple_draw(id, cx, cy, cw, ch, r, ui.th.bg, white);
+        float ly = cy + ch - 10 - text_line_height(fs(14));
+        ui_circle(cx + 15, ly + text_line_height(fs(14)) / 2, 3.5f, color_mix(genre_color(GENRES[i].bit), white, 0.35f));
+        text_draw(FONT_BOLD, fs(14), cx + 24, ly, white, GENRES[i].label, -1);
+        reveal_veil(e, tx, ty, tw, th);
+        A.chip_x[i] = tx; A.chip_y[i] = ty;
+        if (hit_fx(id, tx, ty, tw, th)) run_search_with("", GENRES[i].bit);
+    }
+    int rows = (GENRE_COUNT + cols - 1) / cols;
+    return y + (th + gap) * (float)rows - gap;
+}
+
+/* 見出しと、右の「すべて見る」（押せる） */
+static float caption_link(float y, const char *title, const char *link, int *hit) {
+    y += 22;
+    text_draw(FONT_BOLD, fs(16), left(), y, ui.th.label, title, -1);
+    float lw = text_width(FONT_BOLD, fs(13), link, -1);
+    float lx = left() + inner_w() - lw;
+    text_draw(FONT_BOLD, fs(13), lx, y + 2, ui.th.blue_text, link, -1);
+    *hit = ui_hit(lx - 12, y - 10, lw + 24, fs(16) * 1.5f + 20);
+    return y + fs(16) * 1.5f + 8;
+}
+
 static float scr_home(Screen *s, float y) {
     float x = left(), w = inner_w();
-    char buf[96];
+    char buf[128];
     refresh_featured();
     y += 4;
 
-    /* あいさつと問いかけ（app1 の「こんにちは」「週末、どこへ行く？」） */
+    /* あいさつと問いかけ。右の丸は保存した旅へ */
     {
         float e = reveal(0), d = 10 * (1 - e);
         static const char *const greet[] = {"おはようございます", "こんにちは", "こんばんは"};
-        int gi = A.hour < 11 ? 0 : A.hour < 18 ? 1 : 2;
-        SDL_snprintf(buf, sizeof buf, "%s ・ %d月の旅", greet[gi], A.month);
+        static const char *const wd[7] = {"日", "月", "火", "水", "木", "金", "土"};
+        int gi = A.hour < 11 ? 0 : A.hour < 18 ? 1 : 2, m, dd, wk;
+        trip_date(0, &m, &dd, &wk);
+        SDL_snprintf(buf, sizeof buf, "%s ・ %d月%d日（%s）", greet[gi], m, dd, wd[wk]);
         text_draw(FONT_BOLD, fs(13), x, y + d, color_alpha(ui.th.label2, e), buf, -1);
-        text_draw(FONT_BOLD, fs(26), x, y + fs(13) * 1.6f + d, color_alpha(ui.th.label, e), "どこへ行く？", -1);
+        const char *ask = (wk == 0 || wk >= 5) ? "週末、どこへ行く？" : "次の休み、どこへ行く？";
+        float big = fs(26);
+        while (big > 19 && text_width(FONT_BOLD, big, ask, -1) > w - 58) big -= 1;
+        text_draw(FONT_BOLD, big, x, y + fs(13) * 1.6f + d, color_alpha(ui.th.label, e), ask, -1);
+
+        float bs = 44, bx = x + w - bs, by = y + 4 + d;
+        unsigned id = fx_id("home-saved", 0);
+        int p = ui_pressed(bx, by, bs, bs);
+        card_shadow(bx, by, bs, bs, 3, 0.7f);
+        ui_circle(bx + bs / 2, by + bs / 2, bs / 2, ui.th.sep);
+        ui_circle(bx + bs / 2, by + bs / 2, bs / 2 - 1, p ? ui.th.card_press : ui.th.card);
+        ui_icon(A.saved_count ? ICON_BOOKMARK_FILL : ICON_BOOKMARK, bx + 12, by + 12, 20, ui.th.blue_text);
+        if (A.saved_count) {
+            char nb[8];
+            SDL_snprintf(nb, sizeof nb, "%d", A.saved_count > 99 ? 99 : A.saved_count);
+            float bw2 = text_width(FONT_BOLD, fs(10.5f), nb, -1) + 10, bh = 18;
+            if (bw2 < bh) bw2 = bh;
+            ui_rrect(bx + bs - bw2 + 4, by - 3, bw2, bh, bh / 2, ui.th.bg);
+            ui_rrect(bx + bs - bw2 + 5, by - 2, bw2 - 2, bh - 2, bh / 2 - 1, ui.th.blue);
+            text_draw_center(FONT_BOLD, fs(10.5f), bx + bs - bw2 / 2 + 4, by - 3 + (bh - text_line_height(fs(10.5f))) / 2,
+                             ui.th.on_blue, nb);
+        }
+        if (hit_fx(id, bx, by, bs, bs)) switch_tab(TAB_SAVED);
         y += fs(13) * 1.6f + fs(26) * 1.45f + 14;
     }
 
-    /* 入力・条件・ボタン */
+    /* 探す入口（押すと、さがすの入力欄へ）と、いまの条件（app1 の条件のバー） */
     {
-        float e = reveal(0.08f), d = 14 * (1 - e), y0 = y + d;
-        float cy = search_field(x, y0, w);
-        cy += 10;
+        float e = reveal(0.06f), d = 12 * (1 - e), y0 = y + d;
+        float h = 62, r = 31;
+        unsigned id = fx_id("home-search", 0);
+        int p = ui_pressed(x, y0, w, h);
+        card_shadow(x, y0, w, h, p ? 3 : 9, 1.1f);
+        ui_rrect(x, y0, w, h, r, ui.th.sep);
+        ui_rrect(x + 1, y0 + 1, w - 2, h - 2, r - 1, p ? ui.th.card_press : ui.th.card);
+        ripple_draw(id, x, y0, w, h, r, ui.th.bg, ui.th.blue);
+        ui_circle(x + 31, y0 + h / 2, 19, ui.th.blue_soft);
+        ui_icon(ICON_SEARCH, x + 22, y0 + h / 2 - 9, 18, ui.th.blue_text);
+        float ty = y0 + (h - fs(15) * 1.45f - fs(12.5f) * 1.45f) / 2;
+        text_draw(FONT_BOLD, fs(15), x + 60, ty, ui.th.label, "行き先やしたいことで探す", -1);
+        /* 季節の例が、ゆっくり入れ替わる（書けることの示唆） */
         const char *ex[3];
-        int n = season_examples(ex);
-        float exx = x;
-        for (int i = 0; i < n; i++) {
-            float ew = text_width(FONT_BOLD, fs(12), ex[i], -1) + 24, eh = 30;
-            if (exx + ew > x + w) break;
-            unsigned id = fx_id(ex[i], 1);
-            int p = ui_pressed(exx, cy, ew, eh);
-            ui_rrect(exx, cy, ew, eh, eh / 2, ui.th.sep);
-            ui_rrect(exx + 1, cy + 1, ew - 2, eh - 2, eh / 2 - 1, p ? ui.th.card_press : ui.th.fill);
-            ripple_draw(id, exx, cy, ew, eh, eh / 2, ui.th.bg, ui.th.blue);
-            text_draw_center(FONT_BOLD, fs(12), exx + ew / 2, cy + (eh - text_line_height(fs(12))) / 2, ui.th.label2, ex[i]);
-            if (hit_fx(id, exx, cy, ew, eh)) {
-                SDL_snprintf(A.query, sizeof A.query, "%s", ex[i]);
-                A.composing[0] = 0;
-                A.focused = 1;
-                SDL_StartTextInput(A.win);
-            }
-            exx += ew + 8;
+        int n = season_examples(ex), idx = 0;
+        float a = 1;
+        if (ambient_active()) {
+            float cyc = 3.4f, ph = (float)SDL_fmod(A.amb_t, cyc);
+            idx = (int)(A.amb_t / cyc) % n;
+            a = ph < 0.35f ? ph / 0.35f : ph > cyc - 0.35f ? (cyc - ph) / 0.35f : 1;
         }
-        cy += 30 + 14;
-        cy = trip_form(x, cy, w);
-        cy += 18;
-        if (hero_button(x, cy, w, "行き先を提案してもらう", ui.th.bg)) run_search();
-        A.cta_inline_y = cy;
-        cy += 54;
+        SDL_snprintf(buf, sizeof buf, "例：%s", ex[idx]);
+        text_draw(FONT_REGULAR, fs(12.5f), x + 60, ty + fs(15) * 1.45f + (1 - a) * 3, color_alpha(ui.th.label2, 0.35f + 0.65f * a), buf, -1);
+        ui_icon(ICON_CHEVRON_R, x + w - 30, y0 + h / 2 - 7, 14, ui.th.label3);
+        if (hit_fx(id, x, y0, w, h)) go_search(1);
+        float cy = y0 + h + 10;
+
+        float ch = 42;
+        unsigned id2 = fx_id("home-cond", 0);
+        int p2 = ui_pressed(x, cy, w, ch);
+        ui_rrect(x, cy, w, ch, ch / 2, ui.th.dark ? hexc(0x5A3423) : hexc(0xF1D6C5));
+        ui_rrect(x + 1, cy + 1, w - 2, ch - 2, ch / 2 - 1, p2 ? ui.th.card_press : ui.th.blue_soft);
+        ripple_draw(id2, x, cy, w, ch, ch / 2, ui.th.bg, ui.th.blue);
+        ui_icon(ICON_SLIDERS, x + 15, cy + ch / 2 - 8, 16, ui.th.blue_text);
+        char dl[16], yen[24];
+        days_label(A.days, dl, sizeof dl);
+        if (A.budget > 0) { yen_full(A.budget, yen, sizeof yen); }
+        else SDL_snprintf(yen, sizeof yen, "予算おまかせ");
+        SDL_snprintf(buf, sizeof buf, "%s ・ %s ・ %s発", yen, dl, ORIGINS[A.origin].name);
+        float chw = text_width(FONT_BOLD, fs(12.5f), "変更", -1);
+        if (text_width(FONT_BOLD, fs(13), buf, -1) > w - 40 - chw - 24)
+            SDL_snprintf(buf, sizeof buf, "%s ・ %s", yen, dl);
+        text_draw(FONT_BOLD, fs(13), x + 39, cy + (ch - text_line_height(fs(13))) / 2, ui.th.label, buf, -1);
+        text_draw_right(FONT_BOLD, fs(12.5f), x + w - 16, cy + (ch - text_line_height(fs(12.5f))) / 2, ui.th.blue_text, "変更");
+        if (hit_fx(id2, x, cy, w, ch)) go_search(0);
+        cy += ch;
         reveal_veil(e, x, y0, w, cy - y0);
         y = cy - d;
     }
 
-    /* 今月のおすすめ: 1つめは大きなカード、続きは小さな行 */
+    /* 気分で探す（絵の札） */
+    y = design_caption(y + 2, "気分で探す", "押すとすぐ探します");
+    y = mood_grid(y);
+
+    /* 今週末のおすすめ（app1 の大きなカード） */
     char dl[16], note[64];
     days_label(A.days, dl, sizeof dl);
-    SDL_snprintf(buf, sizeof buf, "%d月のおすすめ", A.month);
-    SDL_snprintf(note, sizeof note, "%sから・%s", ORIGINS[A.origin].name, dl);
     if (A.featured.count > 0) {
-        float e = reveal(0.18f), d = 22 * (1 - e), y0 = y + 6 + d;
-        float cy = design_caption(y0, buf, note);
+        float e = reveal(0.3f), d = 22 * (1 - e), y0 = y + 6 + d;
+        SDL_snprintf(note, sizeof note, "%sから・%s", ORIGINS[A.origin].name, dl);
+        float cy = design_caption(y0, "今週末のおすすめ", note);
         cy = featured_card(cy, &A.featured.items[0], s->scroll);
         reveal_veil(e, x, y0, w, cy - y0);
         y = cy - d;
     }
 
-    /* 気分で探す */
-    {
-        float e = reveal(0.26f), d = 16 * (1 - e), y0 = y + 6 + d;
-        float cy = design_caption(y0, "気分で探す", "いくつでも選べます");
-        cy = genre_chips(cy);
-        reveal_veil(e, x, y0, w, cy - y0);
-        y = cy - d;
-    }
-
-    /* 続きのおすすめ */
+    /* 近場の日帰り（app1 の小さな行） */
     if (A.featured.count > 1) {
         y = design_caption(y + 8, A.days == DAYS_DAYTRIP ? "近場の日帰り" : "ほかの行き先", NULL);
         for (int i = 1; i < A.featured.count && i < 4; i++) {
-            float e = reveal(0.32f + 0.06f * (float)i), d = 18 * (1 - e), y0 = y + d;
-            float cy = nearby_row(y0, &A.featured.items[i]);
-            reveal_veil(e, x, y0, w, cy - y0);
-            y = cy - d + 12;
+            const Suggestion *sg = &A.featured.items[i];
+            y = nearby_row(y, sg, A.days, A.origin, A.genres, 4) + 12;
         }
+        y -= 12;
     }
-    y = footnote(y, "入れた内容は端末の中だけ。通信しないときも、同じように行き先を考えます。");
+
+    /* 季節の行き先（2列） */
+    if (A.featured.count > 5) {
+        SDL_snprintf(buf, sizeof buf, "%d月に行きたい", A.month);
+        y = design_caption(y + 8, buf, "見頃と季節から");
+        float gap = 12, cw = (w - gap) / 2;
+        for (int i = 4; i + 1 < A.featured.count && i < 8; i += 2) {
+            float y1 = mini_card(x, y, cw, &A.featured.items[i]);
+            float y2 = mini_card(x + cw + gap, y, cw, &A.featured.items[i + 1]);
+            y = (y1 > y2 ? y1 : y2) + gap;
+        }
+        y -= gap;
+    }
+
+    /* 保存した旅（最近の2件） */
+    if (A.saved_count > 0) {
+        int all = 0;
+        y = caption_link(y + 8, "保存した旅", "すべて見る", &all);
+        if (all) switch_tab(TAB_SAVED);
+        int shown = 0;
+        for (int i = 0; i < A.saved_count && shown < 2; i++) {
+            int r = region_by_id(A.saved[i].region_id);
+            if (r < 0) continue;
+            const Origin *o = &ORIGINS[A.saved[i].origin];
+            Suggestion sg;
+            SDL_zero(sg);
+            sg.region = r;
+            sg.minutes = engine_travel_minutes(engine_km(o->lat, o->lng, REGIONS[r].lat, REGIONS[r].lng));
+            y = nearby_row(y, &sg, A.saved[i].days, A.saved[i].origin, A.saved[i].genres, 8) + 12;
+            shown++;
+        }
+        y -= 12;
+    }
+    y = footnote(y + 6, "絵は、その土地と季節・時刻から描いた景色です。移動の時間と費用は、距離から出した目安です。");
     return y + 10;
 }
 
@@ -1379,6 +1835,12 @@ static float scr_results(Screen *s, float y) {
         SDL_snprintf(lb[n], sizeof lb[n], "ひとり%sまで", yen); labels[n] = lb[n]; n++;
     }
     for (int i = 1; i < 5; i++) if (TRANSPORTS[i] == r->transport) labels[n++] = TRANSPORT_LABELS[i];
+    if (r->depart > 0 && r->back > 0) {
+        char a[16], b[16];
+        hhmm(r->depart, a, sizeof a);
+        hhmm(r->back, b, sizeof b);
+        SDL_snprintf(lb[n], sizeof lb[n], "%s発・%s着", a, b); labels[n] = lb[n]; n++;
+    }
     if (r->mix == MIX_FAMOUS) labels[n++] = "定番中心";
     if (r->mix == MIX_HIDDEN) labels[n++] = "穴場多め";
     if (r->genres) { genres_label(r->genres, lb[n], sizeof lb[n]); labels[n] = lb[n]; n++; }
@@ -1389,7 +1851,7 @@ static float scr_results(Screen *s, float y) {
     if (r->parsed.pref[0] && n < 12) { SDL_snprintf(lb[n], sizeof lb[n], "%s", r->parsed.pref); labels[n] = lb[n]; n++; }
 
     float pad = 16;
-    float text_h = A.query[0] ? text_draw_wrapped(FONT_REGULAR, fs(15), 0, 0, w - pad * 2, fs(15) * 1.5f, ui.th.label, A.query, 3, 0) + 6 : 0;
+    float text_h = A.result_text[0] ? text_draw_wrapped(FONT_REGULAR, fs(15), 0, 0, w - pad * 2, fs(15) * 1.5f, ui.th.label, A.result_text, 3, 0) + 6 : 0;
     float tags_h = tag_row(0, -10000, w - pad * 2, labels, n, ui.th.fill, ui.th.label);
     float h = pad + fs(13) * 1.45f + 6 + text_h + tags_h + pad;
     ui_rrect(x, y, w, h, 16, ui.th.card);
@@ -1397,9 +1859,9 @@ static float scr_results(Screen *s, float y) {
     ui_icon(ICON_SPARKLE, x + pad, cy + 1, 16, ui.th.blue_text);
     text_draw(FONT_BOLD, fs(13), x + pad + 22, cy, ui.th.blue_text, "希望から読み取ったこと", -1);
     cy += fs(13) * 1.45f + 6;
-    if (A.query[0]) {
+    if (A.result_text[0]) {
         char quoted[600];
-        SDL_snprintf(quoted, sizeof quoted, "「%s」", A.query);
+        SDL_snprintf(quoted, sizeof quoted, "「%s」", A.result_text);
         cy += text_draw_wrapped(FONT_REGULAR, fs(15), x + pad, cy, w - pad * 2, fs(15) * 1.5f, ui.th.label, quoted, 3, 1) + 6;
     }
     tag_row(x + pad, cy, w - pad * 2, labels, n, ui.th.fill, ui.th.label);
@@ -1795,6 +2257,8 @@ static float scr_credits(Screen *s, float y) {
 static const char *screen_title(const Screen *s) {
     switch (s->type) {
     case SCR_HOME: return "旅さき";
+    case SCR_SEARCH: return "旅の条件";
+    case SCR_PICK: return "移動手段";
     case SCR_RESULTS: return "おすすめの行き先";
     case SCR_DETAIL: return REGIONS[s->region].name;
     case SCR_ORIGIN: return "出発地";
@@ -1816,9 +2280,11 @@ static void draw_screen(Screen *s, float x0, int depth) {
     ui.hit_max_y = tabbar_top();
     /* 浮かべたボタンの下は、うしろの画面を押せないようにする */
     float float_y = tabbar_top() - 54 - 12;
-    if (s->type == SCR_HOME && A.float_cta) ui.hit_max_y = float_y - 8;
+    if (s->type == SCR_SEARCH) ui.hit_max_y = float_y - 8;
     switch (s->type) {
     case SCR_HOME: y = scr_home(s, y); break;
+    case SCR_SEARCH: y = scr_search(s, y); break;
+    case SCR_PICK: y = scr_pick(s, y); break;
     case SCR_RESULTS: y = scr_results(s, y); break;
     case SCR_DETAIL: y = scr_detail(s, y); break;
     case SCR_ORIGIN: y = scr_origin(s, y); break;
@@ -1828,18 +2294,14 @@ static void draw_screen(Screen *s, float x0, int depth) {
     case SCR_ABOUT_AI: y = scr_about_ai(s, y); break;
     }
     s->content_h = y - y0 + 28;
-    if (s->type == SCR_HOME) s->content_h += 54 + 12;   /* 浮かべたボタンの分 */
-
-    /* 条件の欄が長くて「行き先を提案してもらう」が画面の下に隠れたら、タブの上に浮かべる */
-    if (s->type == SCR_HOME) {
-        A.float_cta = A.cta_inline_y + 54 > float_y + 2;
-        if (A.float_cta) {
-            ui.hit_min_y = float_y - 8;
-            ui.hit_max_y = tabbar_top();
-            ui_vgradient(x0, float_y - 26, ui.w, 26, color_alpha(ui.th.bg, 0), ui.th.bg);
-            ui_rect(x0, float_y, ui.w, tabbar_top() - float_y, ui.th.bg);
-            if (hero_button(left(), float_y, inner_w(), "行き先を提案してもらう", ui.th.bg)) run_search();
-        }
+    /* さがす: 「旅行先をさがす」はいつもタブの上に浮かべる（app1 と同じ） */
+    if (s->type == SCR_SEARCH) {
+        s->content_h += 54 + 12;
+        ui.hit_min_y = float_y - 8;
+        ui.hit_max_y = tabbar_top();
+        ui_vgradient(x0, float_y - 30, ui.w, 30, color_alpha(ui.th.bg, 0), ui.th.bg);
+        ui_rect(x0, float_y - 1, ui.w, tabbar_top() - float_y + 1, ui.th.bg);
+        if (hero_button(left(), float_y, inner_w(), "旅行先をさがす", ui.th.bg)) run_search();
     }
 
     /* 上のバー: 大きな見出しが隠れたら、小さな見出しを出す */
@@ -1854,7 +2316,7 @@ static void draw_screen(Screen *s, float x0, int depth) {
         ui_hairline(x0, bar_h - 1.0f / ui.scale, ui.w, color_alpha(ui.th.sep, fade));
         text_draw_center(FONT_BOLD, fs(17), x0 + ui.w / 2, ui.safe_top + (NAV_H - text_line_height(fs(17))) / 2,
                          color_alpha(ui.th.label, fade), screen_title(s));
-    } else if (s->type != SCR_HOME) {
+    } else if (s->type != SCR_HOME && s->type != SCR_SEARCH) {
         ui_rect(x0, 0, ui.w, bar_h, ui.th.bg);
     }
     if (depth > 1) {
@@ -1876,8 +2338,8 @@ static void draw_tabbar(void) {
     ui.hit_max_y = ui.h;
     ui_rect(0, y, ui.w, ui.h - y, ui.th.bar);
     ui_hairline(0, y, ui.w, ui.th.sep);
-    static const char *const names[TAB_COUNT] = {"さがす", "保存した旅", "設定"};
-    static const int icons[TAB_COUNT] = {ICON_SEARCH, ICON_BOOKMARK, ICON_SETTINGS};
+    static const char *const names[TAB_COUNT] = {"ホーム", "さがす", "保存した旅", "設定"};
+    static const int icons[TAB_COUNT] = {ICON_HOME, ICON_SEARCH, ICON_BOOKMARK, ICON_SETTINGS};
     float tw = (ui.w - ui.safe_left - ui.safe_right) / TAB_COUNT;
     for (int i = 0; i < TAB_COUNT; i++) {
         float x = ui.safe_left + tw * (float)i;
@@ -1885,6 +2347,7 @@ static void draw_tabbar(void) {
         Color c = on ? ui.th.blue_text : ui.th.label3;
         int icon = icons[i];
         if (icon == ICON_BOOKMARK && on) icon = ICON_BOOKMARK_FILL;
+        if (icon == ICON_HOME && on) icon = ICON_HOME_FILL;
         /* 選んだ瞬間に、アイコンが小さく跳ねる */
         float bt = on && motion_on() ? (float)((ui.now - A.tab_t) / 0.32) : 1;
         float lift = bt < 1 ? SDL_sinf(clamp01(bt) * 3.14159f) * 4 : 0;
@@ -1902,7 +2365,7 @@ static void draw_tabbar(void) {
             } else {
                 A.tab = i;
                 A.anim = 0;
-                if (i == TAB_SEARCH && cur_stack()->depth == 1) { A.home_enter = ui.now; fx_keep(1.0); }
+                if ((i == TAB_HOME || i == TAB_SEARCH) && cur_stack()->depth == 1) { A.home_enter = ui.now; fx_keep(1.0); }
             }
         }
     }
@@ -1955,6 +2418,7 @@ static float max_scroll(const Screen *s) {
 static void update_scroll(float dt) {
     Screen *s = top();
     float mx = max_scroll(s);
+    if (A.slider_grab) { s->vel = 0; return; }   /* つまみを動かしている間は、画面を動かさない */
     if (ui.down && ui.dragging && !A.anim) {
         float target = s->drag_scroll - (ui.my - ui.py);
         /* 端を超えたら重くする */
@@ -2063,34 +2527,55 @@ static int shots_tick(void) {
     }
     shot_next = ui.now + 0.6;
     switch (shot_step++) {
-    case 0: break;
+    case 0: shot_next = ui.now + 1.4; break;   /* 登場の動きが終わるまで */
     case 1: save_shot("01-home"); break;
-    case 2: fake_tap(A.field_x + 60, A.field_y + 20);                 /* 入力欄 */ break;
-    case 3: SDL_snprintf(A.query, sizeof A.query, "紅葉がきれいな温泉に1泊したい"); break;
-    case 4: save_shot("02-typing"); break;
-    case 5: top()->scroll += A.cond_y - 330; break;   /* こだわりの行が見える所まで */
-    case 6: fake_tap(A.cond_x + A.cond_w - 30, A.cond_y + 20); shot_next = ui.now + 0.18;   /* こだわりを開く */ break;
-    case 7: save_shot("03-cond-opening"); break;
-    case 8: save_shot("04-cond-open"); break;
-    case 9: fake_tap(A.cond_x + A.cond_w - 30, A.cond_y + 20); top()->scroll = 0; break;
-    case 10: top()->scroll += A.chip_y[0] - 430; break;   /* 気分の札が見える所まで */
-    case 11: fake_tap(A.chip_x[0] + 12, A.chip_y[0] + 12); shot_next = ui.now + 0.16;   /* 「温泉」 */ break;
-    case 12: save_shot("05-chip-filling"); break;
-    case 13: fake_tap(A.chip_x[1] + 12, A.chip_y[1] + 12);   /* 「自然」 */ break;
-    case 14: save_shot("06-home-scrolled"); fake_scroll(420); break;
-    case 15: save_shot("07-home-nearby"); break;
-    case 16: top()->scroll = 0; A.people = 2; A.budget = 30000; break;
-    case 17: fake_tap(A.cta_x + A.cta_w * 0.7f, A.cta_y + 20); shot_next = ui.now + 0.14;   /* 行き先を提案してもらう */ break;
-    case 18: save_shot("08-push"); break;
-    case 19: save_shot("09-results"); break;
-    case 20: fake_scroll(420); break;
-    case 21: save_shot("10-results-scrolled"); break;
-    case 22: open_detail(A.result.items[0].region, A.result.days, A.result.origin, A.result.genres); break;
-    case 23: save_shot("11-detail"); break;
-    case 24: toggle_saved(top()); A.tab = TAB_SAVED; A.tab_t = ui.now; break;
-    case 25: save_shot("12-saved"); break;
-    case 26: A.tab = TAB_SETTINGS; break;
-    case 27: save_shot("13-settings"); break;
+    case 2: fake_scroll(330); break;
+    case 3: save_shot("02-home-mood"); fake_scroll(560); break;
+    case 4: save_shot("03-home-nearby"); fake_scroll(560); break;
+    case 5: save_shot("04-home-season"); top()->scroll = 0; break;
+    case 6: top()->scroll = A.chip_y[0] - 380; break;
+    case 7: fake_tap(A.chip_x[0] + 30, A.chip_y[0] + 30); shot_next = ui.now + 0.14;   /* 「温泉」の札 */ break;
+    case 8: save_shot("05-mood-push"); break;
+    case 9: save_shot("06-mood-results"); break;
+    case 10: pop(); break;
+    case 11: go_search(0); break;
+    case 12: save_shot("07-search"); break;
+    case 13: fake_tap(A.field_x + 60, A.field_y + 20); break;   /* 入力欄 */
+    case 14: SDL_snprintf(A.query, sizeof A.query, "紅葉がきれいな温泉に行きたい"); break;
+    case 15: save_shot("08-typing"); break;
+    case 16: blur_field(); top()->scroll += A.budget_y - 150; break;
+    case 17: {   /* 予算のつまみを指で右へ動かす（つかむ・動かす） */
+        float sx = left() + 18 + 8, scy = A.budget_y + 16 + fs(12.5f) * 1.5f + 2 + text_line_height(fs(34)) + 12 + 12;
+        ui.down = 1; ui.dragging = 0;
+        ui.px = ui.mx = sx + 10; ui.py = ui.my = scy;
+        A.press_scroll = top()->scroll; top()->drag_scroll = top()->scroll;
+        shot_next = ui.now + 0.1;
+        break;
+    }
+    case 18: ui.dragging = 1; ui.mx = ui.px + (inner_w() - 52) * 0.42f; ui.my = ui.py + 2; shot_next = ui.now + 0.25; break;
+    case 19: save_shot("09-budget-drag"); break;
+    case 20: ui.down = 0; ui.dragging = 0; A.slider_grab = 0; break;
+    case 21: top()->scroll += A.time_y - A.budget_y; A.depart = 8 * 60; A.back = 18 * 60 + 30; break;
+    case 22: save_shot("10-time"); break;
+    case 23: top()->scroll += A.cond_y - 230; break;
+    case 24: fake_tap(A.cond_x + A.cond_w - 30, A.cond_y + 20); shot_next = ui.now + 0.18;   /* こだわりを開く */ break;
+    case 25: save_shot("11-more-opening"); break;
+    case 26: top()->scroll = max_scroll(top()); break;
+    case 27: save_shot("12-more-open"); fake_tap(A.cond_x + A.cond_w - 30, A.cond_y + 20); top()->scroll = 0; A.people = 2; break;
+    case 28: fake_tap(A.cta_x + A.cta_w * 0.7f, A.cta_y + 20); shot_next = ui.now + 0.14;   /* 旅行先をさがす */ break;
+    case 29: save_shot("13-push"); break;
+    case 30: save_shot("14-results"); break;
+    case 31: open_detail(A.result.items[0].region, A.result.days, A.result.origin, A.result.genres); break;
+    case 32: save_shot("15-detail"); break;
+    case 33: toggle_saved(top()); switch_tab(TAB_SAVED); break;
+    case 34: save_shot("16-saved"); break;
+    case 35: switch_tab(TAB_SETTINGS); break;
+    case 36: save_shot("17-settings"); break;
+    case 37: switch_tab(TAB_SEARCH); pop(); pop(); push(SCR_PICK); break;
+    case 38: save_shot("18-pick"); break;
+    case 39: pop(); switch_tab(TAB_HOME); break;
+    case 40: top()->scroll = max_scroll(top()); break;
+    case 41: save_shot("19-home-saved"); top()->scroll = 0; break;
     default: return 1;
     }
     return 0;
@@ -2128,7 +2613,11 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     A.days = DAYS_DAYTRIP;
     A.origin = 2;
     A.people = 1;
+    A.depart = 7 * 60;
+    A.back = 21 * 60;
     A.featured_key = -1;
+    A.fit_key = -1;
+    A.budget_knob = -1;
     load_prefs();
 
     SDL_Time now;
@@ -2154,7 +2643,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
 
     for (int t = 0; t < TAB_COUNT; t++) {
         A.tabs[t].depth = 1;
-        A.tabs[t].s[0].type = t == TAB_SEARCH ? SCR_HOME : t == TAB_SAVED ? SCR_SAVED : SCR_SETTINGS;
+        A.tabs[t].s[0].type = t == TAB_HOME ? SCR_HOME : t == TAB_SEARCH ? SCR_SEARCH : t == TAB_SAVED ? SCR_SAVED : SCR_SETTINGS;
     }
     A.last_frame = (double)SDL_GetTicksNS() / 1e9;
     A.days_thumb = -1;
@@ -2207,6 +2696,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *ev) {
         ui.px = ui.mx = ev->button.x / ui.scale;
         ui.py = ui.my = ev->button.y / ui.scale;
         top()->drag_scroll = top()->scroll;
+        A.press_scroll = top()->scroll;
         top()->vel = 0;
         A.vel_y = 0;
         A.last_move_t = ui.now;
@@ -2241,17 +2731,18 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *ev) {
             ui.ty = ui.py;
             /* 入力欄の外を押したら、キーボードを閉じる（入力欄は描くときに開き直す） */
             if (A.focused && ui.py > content_top() &&
-                !(top()->type == SCR_HOME && ui.px >= A.field_x && ui.px < A.field_x + A.field_w &&
+                !(top()->type == SCR_SEARCH && ui.px >= A.field_x && ui.px < A.field_x + A.field_w &&
                   ui.py >= A.field_y && ui.py < A.field_y + A.field_h))
                 blur_field();
         } else {
             double since = (double)SDL_GetTicksNS() / 1e9 - A.last_move_t;
-            top()->vel = since < 0.08 ? -A.vel_y : 0;
+            top()->vel = since < 0.08 && !A.slider_grab ? -A.vel_y : 0;
             if (top()->vel > 4000) top()->vel = 4000;
             if (top()->vel < -4000) top()->vel = -4000;
         }
         ui.down = 0;
         ui.dragging = 0;
+        A.slider_grab = 0;
         break;
     case SDL_EVENT_MOUSE_WHEEL:
         top()->scroll -= ev->wheel.y * 48;
@@ -2274,7 +2765,7 @@ SDL_AppResult SDL_AppEvent(void *appstate, SDL_Event *ev) {
         if (ev->key.key == SDLK_AC_BACK || ev->key.key == SDLK_ESCAPE) {
             if (A.focused) blur_field();
             else if (cur_stack()->depth > 1) pop();
-            else if (A.tab != TAB_SEARCH) A.tab = TAB_SEARCH;
+            else if (A.tab != TAB_HOME) A.tab = TAB_HOME;
             else if (ev->key.key == SDLK_AC_BACK) return SDL_APP_SUCCESS;
         } else if (A.focused && !A.composing[0]) {
             if (ev->key.key == SDLK_BACKSPACE) delete_last_char();
