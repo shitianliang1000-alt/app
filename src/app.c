@@ -2494,12 +2494,6 @@ static void draw_screen(Screen *s, float x0, int depth) {
     OX = x0;
     /* 地 */
     ui_rect(x0, 0, ui.w, ui.h, ui.th.bg);
-    if (s->type == SCR_HOME || s->type == SCR_SEARCH) {
-        /* 地に、朱と藤色のやわらかい光をにじませる（スクロールで少し動く） */
-        float sc = s->scroll * 0.3f;
-        ui_glow(x0 + ui.w * 0.92f, 120 - sc, ui.w * 0.75f, color_alpha(ui.th.blue, ui.th.dark ? 0.10f : 0.07f));
-        ui_glow(x0 + ui.w * 0.05f, 520 - sc, ui.w * 0.7f, color_alpha(hexc(0x8F7BE0), ui.th.dark ? 0.08f : 0.05f));
-    }
     float y0 = content_top() - s->scroll;
     float y = y0;
     ui.hit_min_y = content_top();
