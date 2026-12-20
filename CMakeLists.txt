@@ -49,7 +49,7 @@ set(FONTS
   "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSansJP-Bold.ttf"
 )
 # 写真（あれば）。出典は assets/photos/CREDITS.txt
-file(GLOB PHOTOS "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/CREDITS.txt")
+file(GLOB PHOTOS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/CREDITS.txt")
 
 foreach(f ${FONTS})
   if(NOT EXISTS "${f}")

@@ -2021,7 +2021,7 @@ static float scr_home(Screen *s, float y) {
         }
         y -= 12;
     }
-    y = footnote(y + 6, "絵は、その土地と季節・時刻から描いた景色です。移動の時間と費用は、距離から出した目安です。");
+    y = footnote(y + 6, "写真はウィキメディア・コモンズから（作者と許諾は設定の「データの出典」に）。写真のない行き先は、その土地と季節・時刻から描いた景色です。移動の時間と費用は、距離から出した目安です。");
     return y + 10;
 }
 
@@ -2808,6 +2808,9 @@ static int shots_tick(void) {
     case 39: pop(); switch_tab(TAB_HOME); break;
     case 40: top()->scroll = max_scroll(top()); break;
     case 41: save_shot("19-home-saved"); top()->scroll = 0; break;
+    case 42: switch_tab(TAB_SETTINGS); push(SCR_CREDITS); break;
+    case 43: top()->scroll = 520; break;
+    case 44: save_shot("20-credits"); break;
     default: return 1;
     }
     return 0;
