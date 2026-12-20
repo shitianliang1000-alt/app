@@ -771,7 +771,7 @@ static void star_sky(float x, float y, float w, float h, float r, int seed, floa
     /* 月（夜）と、山の向こうの日（昼） */
     if (ridges) {
         if (A.hour >= 19 || A.hour < 5) {
-            float mx = x + w * 0.80f, my = y + h * 0.50f;
+            float mx = x + w * (h < 160 ? 0.92f : 0.80f), my = y + h * (h < 160 ? 0.24f : 0.50f);
             ui_glow(mx, my, 34, color_alpha(hexc(0xFFE9C4), 0.30f));
             ui_circle(mx, my, 9.5f, hexc(0xFFF3DC));
             ui_circle(mx + 2.5f, my - 2, 2.2f, color_alpha(hexc(0xE9D9BC), 0.7f));
