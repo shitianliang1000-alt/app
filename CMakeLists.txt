@@ -38,6 +38,7 @@ endif()
 set(SOURCES
   src/app.c
   src/ui.c
+  src/art.c
   src/text.c
   src/engine.c
   src/data_gen.c
