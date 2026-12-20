@@ -806,6 +806,45 @@ static void grad_bar(float x0, float x1, float cy, float th, Color c1, Color c2)
     ui_hgradient(x0 + th / 2, cy - th / 2, x1 - x0 - th, th, c1, c2);
 }
 
+/* ---- 選んだところの「夜空」（札・切り替え・タブ・つまみ） ---- */
+static Color sel_c1(void) { return hexc(0x2B2A5E); }   /* 藍 */
+static Color sel_c2(void) { return hexc(0xB9532F); }   /* 朱 */
+
+/* 小さな星を、四角の中に散らす（seed ごとに同じ並び。またたく） */
+static void tiny_stars(float x, float y, float w, float h, unsigned seed, int n) {
+    float t = (float)A.amb_t;
+    for (int i = 0; i < n; i++) {
+        float sx = x + 4 + hash01(i, (int)seed) * (w - 8), sy = y + 3 + hash01(i, (int)seed + 7) * (h - 6);
+        float tw = motion_on() ? 0.35f + 0.65f * (0.5f + 0.5f * SDL_sinf(t * (1.3f + hash01(i, (int)seed + 3) * 2) + (float)i * 2.1f)) : 0.7f;
+        if (i == 0) sparkle(sx, sy, 3.2f + tw, color_alpha(rgba(255, 246, 226, 255), 0.85f * tw));
+        else ui_circle(sx, sy, 0.7f + hash01(i, (int)seed + 5) * 0.6f, color_alpha(rgba(255, 252, 244, 255), 0.85f * tw));
+    }
+}
+
+/* 選んだ丸い札（藍から朱へ、星つき）。w, h の角はまるい */
+static void night_pill(float x, float y, float w, float h, unsigned seed) {
+    ui_glow(x + w / 2, y + h / 2, w * 0.7f, color_alpha(sel_c2(), ui.th.dark ? 0.22f : 0.16f));
+    grad_bar(x, x + w, y + h / 2, h, sel_c1(), sel_c2());
+    /* 下に、低い山なみの影 */
+    tiny_stars(x + h * 0.3f, y, w - h * 0.6f, h * 0.7f, seed, 3 + (int)(w / 30));
+}
+
+/* 角の丸い四角の夜空（under は外の色）。小さな山の影つき */
+static void night_rect(float x, float y, float w, float h, float r, Color under, unsigned seed) {
+    ui_clip(x, y, w, h);
+    ui_hgradient(x, y, w, h, sel_c1(), sel_c2());
+    ui_vgradient(x, y, w, h * 0.5f, rgba(255, 255, 255, 18), rgba(255, 255, 255, 0));
+    tiny_stars(x, y, w, h * 0.65f, seed, 3 + (int)(w / 26));
+    float ys[12];
+    for (int k = 0; k < 12; k++) {
+        float u = (float)k / 11;
+        ys[k] = y + h * (0.80f + 0.10f * SDL_sinf(u * 6.0f + (float)(seed % 7)));
+    }
+    ui_ridge(ys, 12, x, w, y + h, rgba(0x1A, 0x14, 0x30, 90));
+    ui_clip_end();
+    ui_round_mask(x, y, w, h, r, under);
+}
+
 /* 字の間を空けて書く（app1 の地名「箱 根」の組み方） */
 static float spaced_text(int font, float size, float x, float y, Color c, const char *s, float gap) {
     while (*s) {
@@ -958,8 +997,8 @@ static int segmented_anim(float x, float y, float w, const char *const *labels, 
     }
     float pos = anim ? *anim : target;
     float sx = x + 2 + sw * pos;
-    ui_rrect(sx - 0.5f, y + 1.5f, sw + 1, h - 3, 9, rgba(0x3C, 0x2A, 0x16, ui.th.dark ? 0 : 22));
-    ui_rrect(sx, y + 2, sw, h - 4, 8.5f, ui.th.dark ? hexc(0x3A3229) : ui.th.card);
+    ui_soft_shadow(sx + 4, y + 5, sw - 8, h - 6, 5, color_alpha(sel_c1(), ui.th.dark ? 0.5f : 0.28f));
+    night_rect(sx, y + 2, sw, h - 4, 8.5f, track, fx_id(labels[0], 21));
     int changed = 0;
     for (int i = 0; i < n; i++) {
         float cx = x + 2 + sw * (float)i;
@@ -967,7 +1006,7 @@ static int segmented_anim(float x, float y, float w, const char *const *labels, 
         if (i > 0 && SDL_fabsf(pos - (float)i) > 0.9f && SDL_fabsf(pos - (float)(i - 1)) > 0.9f)
             ui_vhairline(cx, y + 9, h - 18, ui.th.sep);
         text_draw_center(near_ > 0.5f ? FONT_BOLD : FONT_REGULAR, fs(14), cx + sw / 2,
-                         y + (h - text_line_height(fs(14))) / 2, near_ > 0.5f ? ui.th.label : ui.th.label2, labels[i]);
+                         y + (h - text_line_height(fs(14))) / 2, near_ > 0.5f ? rgba(255, 255, 255, 255) : ui.th.label2, labels[i]);
         if (ui_hit(cx, y - 4, sw, h + 8) && *sel != i) { *sel = i; changed = 1; }
     }
     return changed;
@@ -1035,7 +1074,6 @@ static float design_caption(float y, const char *title, const char *note) {
 static float pick_chips(float x, float y, float w, const char *const *labels, int n, int *sel, uint32_t *bits,
                         const char *key, int draw) {
     float h = fs(13) * 1.45f + 14, cx = x;
-    Color on_bg = ui.th.blue_soft, on_line = ui.th.dark ? hexc(0x5A3423) : hexc(0xF1D6C5);
     for (int i = 0; i < n; i++) {
         float cw = text_width(FONT_BOLD, fs(13), labels[i], -1) + 26;
         if (cx + cw > x + w && cx > x) { cx = x; y += h + 8; }
@@ -1043,11 +1081,15 @@ static float pick_chips(float x, float y, float w, const char *const *labels, in
             int on = bits ? ((*bits >> i) & 1) != 0 : (*sel == i);
             unsigned id = fx_id(key, i + 40);
             int p = ui_pressed(cx, y, cw, h);
-            ui_rrect(cx, y, cw, h, h / 2, on ? on_line : ui.th.sep);
-            ui_rrect(cx + 1, y + 1, cw - 2, h - 2, h / 2 - 1, on ? on_bg : p ? ui.th.card_press : ui.th.card);
-            ripple_draw(id, cx, y, cw, h, h / 2, ui.th.card, ui.th.blue);
+            if (on) {
+                night_pill(cx, y, cw, h, id);
+            } else {
+                ui_rrect(cx, y, cw, h, h / 2, ui.th.sep);
+                ui_rrect(cx + 1, y + 1, cw - 2, h - 2, h / 2 - 1, p ? ui.th.card_press : ui.th.card);
+            }
+            ripple_draw(id, cx, y, cw, h, h / 2, ui.th.card, on ? rgba(255, 255, 255, 255) : ui.th.blue);
             text_draw_center(FONT_BOLD, fs(13), cx + cw / 2, y + (h - text_line_height(fs(13))) / 2,
-                             on ? ui.th.blue_text : ui.th.label2, labels[i]);
+                             on ? rgba(255, 255, 255, 255) : ui.th.label2, labels[i]);
             /* 押せる範囲は上下に 6pt ずつ広げる（札が小さいので） */
             if (hit_fx(id, cx, y - 6, cw, h + 12)) {
                 if (bits) *bits ^= 1u << i;
@@ -1165,7 +1207,7 @@ static void slider_track(float x, float cy, float w, float a, float b) {
     float th = 6;
     ui_rrect(x - 3, cy - th / 2, w + 6, th, th / 2, ui.th.fill);
     float x0 = x + w * a - 3, x1 = x + w * b + 3;
-    grad_bar(x0, x1, cy, th, color_mix(ui.th.blue, hexc(0xE8A54B), 0.15f), color_mix(ui.th.blue, hexc(0x8A2E18), 0.25f));
+    grad_bar(x0, x1, cy, th, sel_c1(), sel_c2());
 }
 
 static void slider_knob(float cx, float cy, int active) {
@@ -1174,8 +1216,10 @@ static void slider_knob(float cx, float cy, int active) {
                    ui.th.dark ? rgba(0, 0, 0, 160) : rgba(0x3C, 0x2A, 0x16, 50));
     ui_circle(cx, cy, r, ui.th.sep);
     ui_circle(cx, cy, r - 1, ui.th.dark ? hexc(0xF4EEE3) : rgba(255, 255, 255, 255));
-    ui_circle(cx, cy, active ? 5.5f : 4.5f, ui.th.blue);
-    if (active) ui_glow(cx, cy, r * 2.2f, color_alpha(ui.th.blue, 0.16f));
+    /* つまみの真ん中に、小さな星 */
+    float tw = motion_on() ? 0.5f + 0.5f * SDL_sinf((float)A.amb_t * 2.2f + cx * 0.05f) : 0.8f;
+    sparkle(cx, cy, (active ? 7.5f : 6.0f) + tw, color_mix(sel_c2(), sel_c1(), 0.25f * tw));
+    if (active) ui_glow(cx, cy, r * 2.4f, color_alpha(sel_c2(), 0.20f));
 }
 
 /* 出かける日と日程 */
@@ -2569,22 +2613,21 @@ static void draw_tabbar(void) {
         A.tab_anim += d * (1 - SDL_expf(-A.frame_dt * 14));
         if (SDL_fabsf(d) > 0.003f) fx_keep(0.05);
         else A.tab_anim = target;
-        float cx = ui.safe_left + tw * (A.tab_anim + 0.5f), pw = 58, ph = 30, py = y + 3;
-        ui_glow(cx, py + ph / 2, 40, color_alpha(ui.th.blue, ui.th.dark ? 0.16f : 0.10f));
-        ui_rrect(cx - pw / 2, py, pw, ph, ph / 2, ui.th.blue_soft);
+        float cx = ui.safe_left + tw * (A.tab_anim + 0.5f), pw = 56, ph = 28, py = y + 3;
+        night_pill(cx - pw / 2, py, pw, ph, 77);
     }
     for (int i = 0; i < TAB_COUNT; i++) {
         float x = ui.safe_left + tw * (float)i;
         int on = i == A.tab;
-        Color c = on ? ui.th.blue_text : ui.th.label3;
+        Color c = on ? rgba(255, 255, 255, 255) : ui.th.label3;
         int icon = icons[i];
         if (icon == ICON_BOOKMARK && on) icon = ICON_BOOKMARK_FILL;
         if (icon == ICON_HOME && on) icon = ICON_HOME_FILL;
         /* 選んだ瞬間に、アイコンが小さく跳ねる */
         float bt = on && motion_on() ? (float)((ui.now - A.tab_t) / 0.32) : 1;
         float lift = bt < 1 ? SDL_sinf(clamp01(bt) * 3.14159f) * 4 : 0;
-        ui_icon(icon, x + tw / 2 - 12, y + 6 - lift, 24, c);
-        text_draw_center(on ? FONT_BOLD : FONT_REGULAR, 10.5f, x + tw / 2, y + 31, c, names[i]);
+        ui_icon(icon, x + tw / 2 - 11, y + 6 - lift, 22, c);
+        text_draw_center(on ? FONT_BOLD : FONT_REGULAR, 10.5f, x + tw / 2, y + 33, on ? ui.th.blue_text : ui.th.label3, names[i]);
         if (ui_hit(x, y, tw, TAB_H)) {
             blur_field();
             A.tab_t = ui.now;
