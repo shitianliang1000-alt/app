@@ -48,6 +48,9 @@ set(FONTS
   "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSansJP-Regular.ttf"
   "${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/NotoSansJP-Bold.ttf"
 )
+# 写真（あれば）。出典は assets/photos/CREDITS.txt
+file(GLOB PHOTOS "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/*.png" "${CMAKE_CURRENT_SOURCE_DIR}/assets/photos/CREDITS.txt")
+
 foreach(f ${FONTS})
   if(NOT EXISTS "${f}")
     message(FATAL_ERROR "書体がありません: ${f}\n先に sh app-c/tools/fetch_deps.sh を走らせてください。")
@@ -63,9 +66,12 @@ if(ANDROID)
   set(APP main)
 elseif(APPLE AND CMAKE_SYSTEM_NAME STREQUAL "iOS")
   set(IOS_RESOURCES ios/LaunchScreen.storyboard ios/Assets.xcassets)
-  add_executable(tabisaki MACOSX_BUNDLE ${SOURCES} ${FONTS} ${IOS_RESOURCES})
+  add_executable(tabisaki MACOSX_BUNDLE ${SOURCES} ${FONTS} ${PHOTOS} ${IOS_RESOURCES})
   # 書体は .app の中の fonts/ に（iOS の .app は平らなので Resources が一番上になります）
   set_source_files_properties(${FONTS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/fonts")
+  if(PHOTOS)
+    set_source_files_properties(${PHOTOS} PROPERTIES MACOSX_PACKAGE_LOCATION "Resources/photos")
+  endif()
   set_target_properties(tabisaki PROPERTIES
     RESOURCE "${IOS_RESOURCES}"
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/ios/Info.plist"
@@ -82,6 +88,11 @@ else()
   add_custom_command(TARGET tabisaki POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tabisaki>/fonts"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${FONTS} "$<TARGET_FILE_DIR:tabisaki>/fonts/")
+  if(PHOTOS)
+    add_custom_command(TARGET tabisaki POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:tabisaki>/photos"
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different ${PHOTOS} "$<TARGET_FILE_DIR:tabisaki>/photos/")
+  endif()
   set(APP tabisaki)
 endif()
 
