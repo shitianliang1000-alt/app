@@ -62,12 +62,22 @@ extern const GenreLabel GENRES[GENRE_COUNT];
 /* 日程 */
 enum { DAYS_DAYTRIP = 1, DAYS_ONE_NIGHT = 2, DAYS_LONG = 3 };
 
+/* おもな移動手段（0 = おまかせ。距離で電車・新幹線・飛行機を選ぶ） */
+enum { TR_ANY = 0, TR_TRANSIT, TR_CAR, TR_LOCAL, TR_AIR, TR_COUNT };
+
+/* まわる場所（0 = バランス） */
+enum { MIX_BALANCE = 0, MIX_FAMOUS = 1, MIX_HIDDEN = 2 };
+
 typedef struct {
     char text[512];       /* 希望の文（そのまま） */
     uint32_t genres;      /* 札で選んだ気分 */
     int days;             /* DAYS_* */
     int origin;           /* ORIGINS の番号 */
-    int month, day;       /* 今日（見頃の判定に使う） */
+    int month, day;       /* 出かける日（見頃の判定に使う） */
+    int people;           /* 人数（0 = 1人として数える） */
+    int budget;           /* 予算のめやす（ひとり・円。0 = おまかせ） */
+    int transport;        /* TR_* */
+    int mix;              /* MIX_* */
 } Query;
 
 /* 希望の文を読んだ結果 */
@@ -86,6 +96,7 @@ typedef struct {
     int region;           /* REGIONS の番号 */
     float score;
     int minutes;          /* 出発地からの移動の目安（分） */
+    int cost;             /* ひとりあたりの費用の目安（円。往復の交通・宿・食事・入場） */
     char reasons[REASON_MAX][96];
     int reason_count;
 } Suggestion;
@@ -97,6 +108,7 @@ typedef struct {
     Parsed parsed;
     uint32_t genres;      /* 札と文を合わせた気分 */
     int days, origin;
+    int people, budget, transport, mix;   /* 選んだ条件（そのまま） */
 } Result;
 
 void engine_parse(const Query *q, Parsed *out);
@@ -107,6 +119,16 @@ double engine_km(double lat1, double lng1, double lat2, double lng2);
 int engine_travel_minutes(double km);
 /* 「新幹線・特急」「飛行機」など、目安の乗り物の名前 */
 const char *engine_travel_mode(double km);
+/* 移動手段を選んだときの所要時間と乗り物の名前（TR_ANY なら上と同じ） */
+int engine_travel_minutes_by(double km, int transport);
+const char *engine_travel_mode_by(double km, int transport);
+
+/* ひとりあたりの費用の目安（円、500円単位）。往復の交通・宿・食事・入場を足したもの。
+ * 実際の運賃や宿代ではなく、距離と日数からのおおよその見積もりです。 */
+typedef struct { int travel, stay, food, entry, total; } Cost;
+void engine_cost(int region, int origin, int days, int people, int transport, Cost *out);
+/* 「1.8万円」「6,500円」のように書く */
+void engine_format_yen(int yen, char *buf, int n);
 
 /* 回りかた */
 #define PLAN_MAX 16
@@ -128,6 +150,7 @@ typedef struct {
 } Plan;
 
 void engine_plan(int region, int days, int origin, uint32_t genres, Plan *out);
+void engine_plan_by(int region, int days, int origin, uint32_t genres, int transport, Plan *out);
 
 /* 見頃か（今日が MMDD の範囲に入るか） */
 int engine_in_season(const Spot *s, int month, int day, const char **label);

@@ -79,6 +79,100 @@ const char *engine_travel_mode(double km) {
     return "飛行機";
 }
 
+int engine_travel_minutes_by(double km, int transport) {
+    double route, h;
+    switch (transport) {
+    case TR_CAR:
+        route = km * 1.25;
+        if (km < 30) h = 0.25 + route / 30.0;
+        else if (km < 150) h = 0.3 + route / 55.0;
+        else h = 0.4 + route / 72.0 + (double)(int)(route / 150.0) * 0.25;   /* 休みを足す */
+        break;
+    case TR_LOCAL:
+        route = km * 1.3;
+        if (km < 12) h = 0.25 + km / 25.0;
+        else h = 0.3 + route / 42.0 + (double)(int)(route / 90.0) * 0.2;    /* 乗り換えの待ち */
+        break;
+    case TR_TRANSIT:
+        if (km >= 650) { route = km * 1.3; h = 0.7 + route / 190.0; break; }
+        return engine_travel_minutes(km);
+    case TR_AIR:
+        if (km >= 350) { h = 2.4 + km / 700.0; break; }
+        return engine_travel_minutes(km);
+    default:
+        return engine_travel_minutes(km);
+    }
+    return (int)(h * 60.0 / 5.0 + 0.5) * 5;
+}
+
+const char *engine_travel_mode_by(double km, int transport) {
+    switch (transport) {
+    case TR_CAR: return "車";
+    case TR_LOCAL: return km < 12 ? "電車・バス" : "普通列車";
+    case TR_TRANSIT: return km >= 650 ? "新幹線・特急" : engine_travel_mode(km);
+    case TR_AIR: return km >= 350 ? "飛行機" : engine_travel_mode(km);
+    default: return engine_travel_mode(km);
+    }
+}
+
+/* 片道の運賃の目安（ひとり）。JR のきっぷの値段にだいたい合わせた、距離からの見積もり */
+static int fare_one_way(double km, int transport, int people) {
+    double route = km * 1.3, f;
+    int air = (transport == TR_AIR && km >= 350) || (transport == TR_ANY && km >= 650);
+    if (transport == TR_CAR) {
+        double r = km * 1.25;
+        f = r * 14.0 + (km > 40 ? r * 22.0 : 0);             /* ガソリンと高速代 */
+        return (int)(f / (people < 1 ? 1 : people));
+    }
+    if (air) return (int)(14000.0 + km * 9.0 + 1500.0);       /* 空港までの行き来を含む */
+    f = 150.0 + route * 16.5;                                 /* 乗車券 */
+    if (transport != TR_LOCAL) {
+        if (route > 400) f += 2400.0 + route * 9.0;           /* 新幹線 */
+        else if (route > 90) f += 900.0 + route * 7.0;        /* 特急 */
+    }
+    return (int)f;
+}
+
+void engine_cost(int region, int origin, int days, int people, int transport, Cost *out) {
+    memset(out, 0, sizeof *out);
+    if (region < 0 || region >= REGION_COUNT) return;
+    if (origin < 0 || origin >= ORIGIN_COUNT) origin = 2;
+    if (people < 1) people = 1;
+    const Region *rg = &REGIONS[region];
+    const Origin *o = &ORIGINS[origin];
+    double km = engine_km(o->lat, o->lng, rg->lat, rg->lng);
+    int nd = days == DAYS_ONE_NIGHT ? 2 : days == DAYS_LONG ? 3 : 1;
+    int nights = nd - 1;
+    out->travel = fare_one_way(km, transport, people) * 2;
+    out->stay = nights * (people == 1 ? 11000 : people == 2 ? 9500 : 8500);
+    out->food = nd * 2200 + nights * 3000;
+    /* 入場料: そのエリアの有料の所の平均を、1日に2か所ぶん */
+    int sum = 0, cnt = 0;
+    for (int k = 0; k < rg->count; k++) {
+        const Spot *sp = &SPOTS[rg->first + k];
+        if (sp->fee > 0) { sum += sp->fee; cnt++; }
+    }
+    int avg = cnt ? sum / cnt : 600;
+    if (avg > 2500) avg = 2500;
+    out->entry = avg * 2 * nd;
+    out->travel = (out->travel + 50) / 100 * 100;
+    out->entry = (out->entry + 50) / 100 * 100;
+    int t = out->travel + out->stay + out->food + out->entry;
+    out->total = (t + 250) / 500 * 500;
+}
+
+void engine_format_yen(int yen, char *buf, int n) {
+    if (yen >= 10000) {
+        int tenth = (yen + 500) / 1000;      /* 1000円単位 */
+        if (tenth % 10 == 0) snprintf(buf, (size_t)n, "%d万円", tenth / 10);
+        else snprintf(buf, (size_t)n, "%d.%d万円", tenth / 10, tenth % 10);
+    } else if (yen >= 1000) {
+        snprintf(buf, (size_t)n, "%d,%03d円", yen / 1000, yen % 1000);
+    } else {
+        snprintf(buf, (size_t)n, "%d円", yen);
+    }
+}
+
 void engine_format_minutes(int min, char *buf, int n) {
     if (min < 60) snprintf(buf, (size_t)n, "%d分", min);
     else if (min % 60 == 0) snprintf(buf, (size_t)n, "%d時間", min / 60);
@@ -193,6 +287,10 @@ void engine_suggest(const Query *q, Result *out) {
     out->genres = want;
     out->days = days;
     out->origin = origin;
+    out->people = q->people < 1 ? 1 : q->people;
+    out->budget = q->budget;
+    out->transport = q->transport;
+    out->mix = q->mix;
 
     static Suggestion all[4096];
     int n = 0;
@@ -204,7 +302,10 @@ void engine_suggest(const Query *q, Result *out) {
         memset(&s, 0, sizeof s);
         s.region = r;
         double km = engine_km(o->lat, o->lng, rg->lat, rg->lng);
-        s.minutes = engine_travel_minutes(km);
+        s.minutes = engine_travel_minutes_by(km, q->transport);
+        Cost cost;
+        engine_cost(r, origin, days, out->people, q->transport, &cost);
+        s.cost = cost.total;
         float score = 0;
 
         /* 気分に合うスポットの多さ */
@@ -219,7 +320,10 @@ void engine_suggest(const Query *q, Result *out) {
             if (engine_in_season(sp, q->month, q->day, &lab)) { season_hits++; season_label = lab; }
             if (p->tags & sp->tags) tag_hits++;
         }
-        score += (float)(fame > 24 ? 24 : fame) * 0.35f;
+        /* 定番か穴場か: 有名な所の多さをどれだけ買うか */
+        float fame_w = q->mix == MIX_FAMOUS ? 0.6f : q->mix == MIX_HIDDEN ? 0.05f : 0.35f;
+        score += (float)(fame > 24 ? 24 : fame) * fame_w;
+        if (q->mix == MIX_HIDDEN && fame <= 10 && rg->count >= 3) { score += 5.0f; add_reason(&s, "人の少ない穴場"); }
 
         if (want) {
             int wanted = 0, covered = 0, any = 0;
@@ -279,6 +383,20 @@ void engine_suggest(const Query *q, Result *out) {
         }
 
         if (s.minutes < 40 && p->region != r) score -= 4.0f;   /* 近すぎると旅らしくない */
+
+        /* 予算: 収まれば少し上げ、こえるほど大きく下げる */
+        if (q->budget > 0) {
+            if (s.cost <= q->budget) {
+                score += 3.0f;
+                char yen[24], buf[64];
+                engine_format_yen(s.cost, yen, sizeof yen);
+                snprintf(buf, sizeof buf, "予算内（ひとり約%s）", yen);
+                add_reason(&s, buf);
+            } else {
+                float over = (float)(s.cost - q->budget) / (float)q->budget;
+                score -= 10.0f + over * 60.0f;
+            }
+        }
         if (p->region == r) { score += 60.0f; add_reason(&s, "希望に書いた場所"); }
         if (rg->tagline[0]) score += 4.0f;    /* 人が紹介文を書いたエリア */
         if (popcount(want) == 0 && !season_hits && !p->region) {
@@ -327,12 +445,16 @@ static float spot_pref(const Spot *s, uint32_t genres) {
 }
 
 void engine_plan(int region, int days, int origin, uint32_t genres, Plan *out) {
+    engine_plan_by(region, days, origin, genres, TR_ANY, out);
+}
+
+void engine_plan_by(int region, int days, int origin, uint32_t genres, int transport, Plan *out) {
     memset(out, 0, sizeof *out);
     const Region *rg = &REGIONS[region];
     if (origin < 0 || origin >= ORIGIN_COUNT) origin = 2;
     const Origin *o = &ORIGINS[origin];
     double km = engine_km(o->lat, o->lng, rg->lat, rg->lng);
-    out->travel_min = engine_travel_minutes(km);
+    out->travel_min = engine_travel_minutes_by(km, transport);
     out->days = days < 1 ? 1 : days > 3 ? 3 : days;
 
     /* 候補: 好みに合う順に最大 12 か所 */

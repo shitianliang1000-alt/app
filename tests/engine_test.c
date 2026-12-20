@@ -69,6 +69,49 @@ int main(void) {
     CHECK(p.days == 3, "2泊3日の計画");
     for (int i = 0; i < p.count; i++) CHECK(p.stops[i].leave <= 20 * 60, "%d日目 %s が20時までに終わる", p.stops[i].day, SPOTS[p.stops[i].spot].name);
 
+    /* ---- 予算・人数・移動手段・まわる場所 ---- */
+    {
+        Query q; memset(&q, 0, sizeof q);
+        q.days = DAYS_ONE_NIGHT; q.origin = 2; q.month = 11; q.day = 20; q.people = 2; q.budget = 30000;
+        snprintf(q.text, sizeof q.text, "温泉");
+        engine_suggest(&q, &r);
+        int under = 0;
+        for (int i = 0; i < r.count && i < 5; i++) {
+            char y[24]; engine_format_yen(r.items[i].cost, y, sizeof y);
+            printf("    %d. %s ひとり約%s\n", i + 1, REGIONS[r.items[i].region].name, y);
+            if (r.items[i].cost <= q.budget) under++;
+        }
+        CHECK(under >= 4, "予算3万円なら、上の5件のうち4件以上が予算内（%d件）", under);
+        CHECK(r.people == 2 && r.budget == 30000, "選んだ人数と予算が結果に残る");
+
+        Cost c1, c2, c3;
+        engine_cost(r.items[0].region, 2, DAYS_DAYTRIP, 1, TR_ANY, &c1);
+        engine_cost(r.items[0].region, 2, DAYS_LONG, 1, TR_ANY, &c2);
+        CHECK(c2.total > c1.total && c1.stay == 0 && c2.stay > 0, "泊まるほど費用が増え、日帰りは宿代なし");
+        engine_cost(r.items[0].region, 2, DAYS_DAYTRIP, 4, TR_CAR, &c3);
+        Cost c4; engine_cost(r.items[0].region, 2, DAYS_DAYTRIP, 1, TR_CAR, &c4);
+        CHECK(c3.travel < c4.travel, "車は人数で割るので、4人のほうがひとりの交通費が安い");
+        CHECK(c1.total % 500 == 0, "費用は500円単位");
+
+        char y[24];
+        engine_format_yen(18400, y, sizeof y); CHECK(strcmp(y, "1.8万円") == 0, "18400円は「1.8万円」（%s）", y);
+        engine_format_yen(20000, y, sizeof y); CHECK(strcmp(y, "2万円") == 0, "20000円は「2万円」（%s）", y);
+        engine_format_yen(6500, y, sizeof y); CHECK(strcmp(y, "6,500円") == 0, "6500円は「6,500円」（%s）", y);
+
+        double km = 300;
+        CHECK(engine_travel_minutes_by(km, TR_LOCAL) > engine_travel_minutes_by(km, TR_ANY), "普通列車のみは時間がかかる");
+        CHECK(strcmp(engine_travel_mode_by(km, TR_CAR), "車") == 0, "車を選ぶと乗り物は「車」");
+        CHECK(strcmp(engine_travel_mode_by(1000, TR_TRANSIT), "飛行機") != 0, "電車を選ぶと遠くても飛行機にしない");
+
+        memset(&q, 0, sizeof q);
+        q.days = DAYS_DAYTRIP; q.origin = 2; q.month = 11; q.day = 20; q.mix = MIX_HIDDEN;
+        engine_suggest(&q, &r);
+        int hidden = 0;
+        for (int i = 0; i < r.count; i++)
+            for (int k = 0; k < r.items[i].reason_count; k++) if (strstr(r.items[i].reasons[k], "穴場")) hidden++;
+        CHECK(hidden >= 1, "穴場多めにすると、穴場の理由がつく所が出る（%d件）", hidden);
+    }
+
     printf("\n%s（失敗 %d）\n", failures ? "NG" : "すべて ok", failures);
     return failures ? 1 : 0;
 }
