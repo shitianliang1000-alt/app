@@ -92,6 +92,24 @@ Android だけは、起動の入口に SDL3 が用意している Java（`SDLAct
 費用の目安（`engine_cost`）も、距離と日数・人数からの見積もりです: 往復の運賃（乗車券に特急・新幹線の分を足す。車ならガソリンと高速代を人数で割る）、
 宿（1泊ひとり 8,500〜11,000 円）、食事、そのエリアの入場料の平均。実際の運賃や宿代ではありません。
 
+### ローカルAIで並べ直す（`src/ai.c`、パソコンだけ）
+
+パソコンで動く言語モデル（Ollama や llama.cpp の `llama-server` など、OpenAI 互換の
+`/v1/chat/completions` を出すもの）があれば、エンジンが選んだ候補を、希望の文に合う順に並べ直し、
+上位3か所に一言を添えます。候補の外の場所は出しません（答えの id が候補に無ければ捨てます）。
+
+```sh
+ollama pull qwen2.5:7b && ollama serve        # 既定のつなぎ先: http://127.0.0.1:11434/v1/chat/completions
+TABISAKI_AI_URL=http://127.0.0.1:8080/v1/chat/completions TABISAKI_AI_MODEL=mymodel ./build/tabisaki
+TABISAKI_AI_URL=off ./build/tabisaki          # 使わない
+```
+
+- 送るのは、希望の文・条件（出発地・日程・人数・予算・移動・時刻）・候補の名前と目安だけ。行き先は端末の外の
+  サービスには送らず、つなぐのは自分のパソコンの中のモデルです（`http://` のみ。TLS はありません）
+- 別のスレッドで問い合わせ、つながらない・時間切れ（120 秒）・形がくずれた答えのときは、エンジンの順のまま見せます
+- 設定の「ローカルAI（パソコン）」で、使う・使わないを切り替えられます
+- iPhone・Android・Windows では今は使いません（つなぎ先を決める画面がまだ無いため）
+
 ## 組み立てかた
 
 まず、SDL3 のソースと書体を取ってきます（リポジトリには入れていません）。
@@ -155,6 +173,7 @@ app-c/
   src/art.c, art.h  カードの景色（ベクターの風景画と、その覚えておき）
   src/text.c, text.h 日本語の文字（stb_truetype、折り返しと行頭の禁則）
   src/engine.c, .h  行き先を選ぶ・回りかたを組む（SDL に頼らない）
+  src/ai.c, ai.h    ローカルAI（OpenAI 互換）に並べ直しを頼む（パソコンだけ）
   src/data_gen.c    収録（自動で作る）
   tests/engine_test.c
   android/          AndroidManifest・アイコン・入口の Java・build.sh

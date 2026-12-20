@@ -17,6 +17,7 @@
 #include "text.h"
 #include "ui.h"
 #include "art.h"
+#include "ai.h"
 
 #define APP_VERSION "1.0.0"
 
@@ -97,6 +98,12 @@ static struct {
     char result_text[512];        /* 一覧の元になった文 */
     float tab_anim;               /* タブの下の丸い札の位置 */
     float budget_shown;           /* 数え上がっていく予算の数字 */
+    /* ローカルAI */
+    int ai_on;                    /* 設定で使う（パソコンのとき） */
+    int ai_status;                /* AI_* */
+    double ai_t;                  /* 問い合わせた・答えが来た時刻 */
+    char ai_note[SUGGEST_MAX][AI_NOTE_LEN];
+    char ai_summary[400], ai_error[256];
 
     /* 設定 */
     int theme_mode;               /* 0 端末に合わせる、1 明るい、2 暗い */
@@ -152,7 +159,7 @@ static void save_prefs(void) {
                  A.reduce_motion, A.origin, A.days, (unsigned)A.genres);
     SDL_IOprintf(io, "people=%d\nbudget=%d\ntransport=%d\nmix=%d\npurposes=%u\n", A.people, A.budget, A.transport,
                  A.mix, (unsigned)A.purposes);
-    SDL_IOprintf(io, "depart=%d\nback=%d\n", A.depart, A.back);
+    SDL_IOprintf(io, "depart=%d\nback=%d\nai=%d\n", A.depart, A.back, A.ai_on);
     for (int i = 0; i < A.saved_count; i++) {
         SavedTrip *t = &A.saved[i];
         SDL_IOprintf(io, "saved=%s\t%d\t%d\t%u\t%s\n", t->region_id, t->days, t->origin, (unsigned)t->genres, t->date);
@@ -183,6 +190,7 @@ static void load_prefs(void) {
         else if (sscanf(line, "purposes=%u", &u) == 1) A.purposes = u;
         else if (sscanf(line, "depart=%d", &v) == 1 && v >= 5 * 60 && v <= 22 * 60) A.depart = v;
         else if (sscanf(line, "back=%d", &v) == 1 && v >= 7 * 60 && v <= 24 * 60) A.back = v;
+        else if (sscanf(line, "ai=%d", &v) == 1) A.ai_on = v ? 1 : 0;
         else if (SDL_strncmp(line, "saved=", 6) == 0 && A.saved_count < SAVED_MAX) {
             SavedTrip t;
             SDL_zero(t);
@@ -331,7 +339,46 @@ static void run_search_with(const char *text, uint32_t genres) {
     q.depart = A.depart;
     q.back = A.back;
     engine_suggest(&q, &A.result);
+    /* パソコンなら、ローカルAIに並べ方と一言を聞く（答えが来るまでは点数の順） */
+    SDL_zeroa(A.ai_note);
+    A.ai_summary[0] = A.ai_error[0] = 0;
+    A.ai_status = AI_IDLE;
+    if (A.ai_on && ai_available() && A.result.count > 0) {
+        ai_request(text, &A.result);
+        A.ai_status = AI_RUNNING;
+        A.ai_t = ui.now;
+    }
     push(SCR_RESULTS);
+}
+
+/* AI の答えが来ていたら、一覧を並べ直す（毎フレーム） */
+static void ai_update(void) {
+    if (A.ai_status != AI_RUNNING) return;
+    AiAnswer ans;
+    int st = ai_poll(&ans);
+    if (st == AI_DONE) {
+        Suggestion items[SUGGEST_MAX];
+        char notes[SUGGEST_MAX][AI_NOTE_LEN];
+        int n = 0;
+        for (int i = 0; i < ans.count && n < A.result.count; i++) {
+            items[n] = A.result.items[ans.order[i]];
+            SDL_strlcpy(notes[n], ans.notes[ans.order[i]], AI_NOTE_LEN);
+            n++;
+        }
+        if (n == A.result.count) {
+            SDL_memcpy(A.result.items, items, sizeof items[0] * (size_t)n);
+            SDL_memcpy(A.ai_note, notes, sizeof notes[0] * (size_t)n);
+        }
+        SDL_strlcpy(A.ai_summary, ans.summary, sizeof A.ai_summary);
+        A.ai_status = AI_DONE;
+        A.ai_t = ui.now;
+        A.dirty = 1;
+    } else if (st == AI_FAILED) {
+        SDL_strlcpy(A.ai_error, ans.error, sizeof A.ai_error);
+        A.ai_status = AI_FAILED;
+        A.ai_t = ui.now;
+        A.dirty = 1;
+    }
 }
 
 static void run_search(void) { run_search_with(A.query, A.genres); }
@@ -1744,11 +1791,18 @@ static float region_card(float y, const Suggestion *sg, int rank, int compact) {
         if (rg->genres & GENRES[i].bit) { SDL_snprintf(g1, sizeof g1, "%s", GENRES[i].label); break; }
     SDL_snprintf(meta, sizeof meta, "%s%s%s", rg->pref, g1[0] ? " · " : "", g1);
     const char *blurb = rg->tagline[0] ? rg->tagline : SPOTS[rg->first].desc;
+    /* ローカルAIの一言（あれば） */
+    const char *note = NULL;
+    if (!compact && sg >= A.result.items && sg < A.result.items + A.result.count) {
+        int k = (int)(sg - A.result.items);
+        if (A.ai_note[k][0]) note = A.ai_note[k];
+    }
 
     /* 高さを測る */
     float h = art + 13 + fs(12.5f) * 1.5f + 10;
     h += text_draw_wrapped(FONT_REGULAR, fs(14), 0, 0, tw, fs(14) * 1.6f, ui.th.label, blurb, compact ? 2 : 3, 0);
     if (!compact) h += 6 + text_draw_wrapped(FONT_REGULAR, fs(12), 0, 0, tw, fs(12) * 1.5f, ui.th.label2, names, 1, 0);
+    if (note) h += 10 + text_draw_wrapped(FONT_BOLD, fs(13), 0, 0, tw - 22, fs(13) * 1.5f, ui.th.blue_text, note, 2, 0);
     if (sg->reason_count) h += 12 + fs(12) * 1.45f + 8;
     h += 14;
 
@@ -1797,6 +1851,11 @@ static float region_card(float y, const Suggestion *sg, int rank, int compact) {
     if (!compact) {
         cy += 6;
         cy += text_draw_wrapped(FONT_REGULAR, fs(12), cx, cy, tw, fs(12) * 1.5f, ui.th.label2, names, 1, 1);
+    }
+    if (note) {
+        cy += 10;
+        sparkle(cx + 7, cy + fs(13) * 0.75f, 6, ui.th.blue_text);
+        cy += text_draw_wrapped(FONT_BOLD, fs(13), cx + 22, cy, tw - 22, fs(13) * 1.5f, ui.th.blue_text, note, 2, 1);
     }
     if (sg->reason_count) {
         cy += 12;
@@ -2124,6 +2183,42 @@ static float scr_results(Screen *s, float y) {
     tag_row(x + pad, cy, w - pad * 2, labels, n, ui.th.fill, ui.th.label);
     y += h;
 
+    /* ローカルAI: 考えている間は夜空の帯がゆらぎ、答えが来たら、ひとことを出す */
+    if (A.ai_status == AI_RUNNING || (A.ai_status == AI_DONE && A.ai_summary[0])) {
+        y += 10;
+        Color white = rgba(255, 255, 255, 255);
+        const char *msg = A.ai_status == AI_RUNNING ? "ローカルAIが、希望に合う順を考えています" : A.ai_summary;
+        float th = A.ai_status == AI_RUNNING ? fs(14) * 1.5f
+                 : text_draw_wrapped(FONT_BOLD, fs(14), 0, 0, w - pad * 2 - 26, fs(14) * 1.55f, white, msg, 3, 0);
+        float hh = pad + fs(11.5f) * 1.6f + th + pad;
+        night_rect(x, y, w, hh, 16, ui.th.bg, 909);
+        if (A.ai_status == AI_RUNNING) {
+            /* 光の帯が流れる */
+            float ph = (float)SDL_fmod(ui.now - A.ai_t, 1.6) / 1.6f;
+            ui_clip(x, y, w, hh);
+            float bx = x - 80 + (w + 160) * ph;
+            ui_hgradient(bx - 60, y, 60, hh, rgba(255, 255, 255, 0), rgba(255, 255, 255, 34));
+            ui_hgradient(bx, y, 60, hh, rgba(255, 255, 255, 34), rgba(255, 255, 255, 0));
+            ui_clip_end();
+            ui_round_mask(x, y, w, hh, 16, ui.th.bg);
+            fx_keep(0.1);
+        }
+        spaced_text(FONT_BOLD, fs(11.5f), x + pad, y + pad, color_alpha(hexc(0xFFD9B8), 0.95f), "LOCAL AI", fs(11.5f) * 0.16f);
+        float cy2 = y + pad + fs(11.5f) * 1.6f;
+        sparkle(x + pad + 8, cy2 + fs(14) * 0.75f, 7, white);
+        if (A.ai_status == AI_RUNNING) {
+            char dots[64];
+            int nd = 1 + (int)(SDL_fmod(ui.now, 1.2) / 0.4);
+            SDL_snprintf(dots, sizeof dots, "%s%s", msg, nd == 1 ? "." : nd == 2 ? ".." : "...");
+            text_draw(FONT_BOLD, fs(14), x + pad + 26, cy2, white, dots, -1);
+        } else {
+            text_draw_wrapped(FONT_BOLD, fs(14), x + pad + 26, cy2, w - pad * 2 - 26, fs(14) * 1.55f, white, msg, 3, 1);
+        }
+        y += hh;
+    } else if (A.ai_status == AI_FAILED) {
+        y = footnote(y + 6, "ローカルAIにつながらなかったので、距離と点数の順に並べています。");
+    }
+
     if (r->count == 0) {
         y = footnote(y + 8, "合う行き先が見つかりませんでした。気分の札を減らすか、県の名前を外してみてください。");
         return y;
@@ -2443,6 +2538,19 @@ static float scr_settings(Screen *s, float y) {
         y += h;
     }
 
+    if (ai_available()) {
+        y = section(y + 6, "ローカルAI（パソコン）");
+        static const char *const ai_labels[] = {"使わない", "使う"};
+        float h = 16 + 34 + 12 + fs(13) * 1.5f * 2 + 14;
+        ui_rrect(x, y, w, h, 14, ui.th.card);
+        if (segmented(x + 16, y + 16, w - 32, ai_labels, 2, &A.ai_on)) save_prefs();
+        char info[400];
+        SDL_snprintf(info, sizeof info, "%s に、モデル %s で問い合わせます。", ai_endpoint(), ai_model());
+        text_draw_wrapped(FONT_REGULAR, fs(13), x + 16, y + 16 + 34 + 12, w - 32, fs(13) * 1.5f, ui.th.label2, info, 2, 1);
+        y += h;
+        y = footnote(y, "Ollama や llama.cpp のサーバーをパソコンで動かすと、行き先の並べ方と一言を AI が考えます。送るのは希望の文・条件・候補だけで、外のサービスには送りません。");
+    }
+
     y = section(y + 6, "旅の初期設定");
     if (list_row(x, y, w, 50, "出発する街", ORIGINS[A.origin].name, 1, 0, 1, 1)) push(SCR_ORIGIN);
     y += 50;
@@ -2458,7 +2566,8 @@ static float scr_settings(Screen *s, float y) {
     y += 50;
     list_row(x, y, w, 50, "版", APP_VERSION, 0, 0, 0, 1);
     y += 50;
-    y = footnote(y, "旅さきは通信をしません。位置情報も使わず、希望の文や保存した旅は端末の外に出ません。");
+    y = footnote(y, ai_available() ? "ローカルAIのほかは通信をしません。位置情報も使わず、保存した旅は端末の外に出ません。"
+                                    : "旅さきは通信をしません。位置情報も使わず、希望の文や保存した旅は端末の外に出ません。");
     return y;
 }
 
@@ -2721,7 +2830,7 @@ static int is_animating(void) {
     Screen *s = top();
     float mx = max_scroll(s);
     return A.anim || s->vel != 0 || s->scroll < 0 || s->scroll > mx + 0.01f || ui.down || A.focused ||
-           ui.now < A.fx_until || ambient_active() || art_busy();
+           ui.now < A.fx_until || ambient_active() || art_busy() || A.ai_status == AI_RUNNING;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2840,20 +2949,22 @@ static int shots_tick(void) {
     case 28: fake_tap(A.cta_x + A.cta_w * 0.7f, A.cta_y + 20); shot_next = ui.now + 0.14;   /* 旅行先をさがす */ break;
     case 29: save_shot("13-push"); break;
     case 30: save_shot("14-results"); break;
-    case 31: open_detail(A.result.items[0].region, A.result.days, A.result.origin, A.result.genres); break;
-    case 32: save_shot("15-detail"); break;
-    case 33: toggle_saved(top()); switch_tab(TAB_SAVED); break;
-    case 34: save_shot("16-saved"); break;
-    case 35: switch_tab(TAB_SETTINGS); break;
-    case 36: save_shot("17-settings"); break;
-    case 37: switch_tab(TAB_SEARCH); pop(); pop(); push(SCR_PICK); break;
-    case 38: save_shot("18-pick"); break;
-    case 39: pop(); switch_tab(TAB_HOME); break;
-    case 40: top()->scroll = max_scroll(top()); break;
-    case 41: save_shot("19-home-saved"); top()->scroll = 0; break;
-    case 42: switch_tab(TAB_SETTINGS); push(SCR_CREDITS); break;
-    case 43: top()->scroll = 520; break;
-    case 44: save_shot("20-credits"); break;
+    case 31: shot_next = ui.now + 2.2; break;   /* ローカルAIの答えを待つ */
+    case 32: save_shot("14b-results-ai"); break;
+    case 33: open_detail(A.result.items[0].region, A.result.days, A.result.origin, A.result.genres); break;
+    case 34: save_shot("15-detail"); break;
+    case 35: toggle_saved(top()); switch_tab(TAB_SAVED); break;
+    case 36: save_shot("16-saved"); break;
+    case 37: switch_tab(TAB_SETTINGS); break;
+    case 38: save_shot("17-settings"); break;
+    case 39: switch_tab(TAB_SEARCH); pop(); pop(); push(SCR_PICK); break;
+    case 40: save_shot("18-pick"); break;
+    case 41: pop(); switch_tab(TAB_HOME); break;
+    case 42: top()->scroll = max_scroll(top()); break;
+    case 43: save_shot("19-home-saved"); top()->scroll = 0; break;
+    case 44: switch_tab(TAB_SETTINGS); push(SCR_CREDITS); break;
+    case 45: top()->scroll = 520; break;
+    case 46: save_shot("20-credits"); break;
     default: return 1;
     }
     return 0;
@@ -2897,6 +3008,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     A.fit_key = -1;
     A.budget_knob = -1;
     A.tab_anim = -1;
+    A.ai_on = 1;
     load_prefs();
 
     SDL_Time now;
@@ -2912,6 +3024,7 @@ SDL_AppResult SDL_AppInit(void **appstate, int argc, char **argv) {
     const char *fake_date = SDL_getenv("TABISAKI_DATE");   /* 試験用 "11-20" */
     if (fake_date) sscanf(fake_date, "%d-%d", &A.month, &A.day);
 
+    ai_init();
     ui_init(A.win, A.ren);
     if (!text_init(A.ren, "fonts/NotoSansJP-Regular.ttf", "fonts/NotoSansJP-Bold.ttf")) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "旅さき", "書体（fonts/）が見つかりません。", A.win);
@@ -3074,6 +3187,7 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
     if (shots_dir && shots_tick()) return SDL_APP_SUCCESS;
 #endif
     update_scroll(dt);
+    ai_update();
     SDL_SetRenderDrawColor(A.ren, ui.th.bg.r, ui.th.bg.g, ui.th.bg.b, 255);
     SDL_RenderClear(A.ren);
     draw_frame();
@@ -3094,6 +3208,7 @@ SDL_AppResult SDL_AppIterate(void *appstate) {
 void SDL_AppQuit(void *appstate, SDL_AppResult result) {
     (void)appstate; (void)result;
     save_prefs();
+    ai_quit();
     art_reset();
     photo_reset();
     text_quit();
