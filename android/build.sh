@@ -49,6 +49,8 @@ find "$OUT/classes" -name '*.class' > "$OUT/classes.txt"
 
 # 3. 書体・アイコン・画面の設定をまとめる
 cp assets/fonts/NotoSansJP-Regular.ttf assets/fonts/NotoSansJP-Bold.ttf assets/fonts/OFL.txt "$STAGE/assets/fonts/"
+if ls assets/photos/*.png >/dev/null 2>&1; then mkdir -p "$STAGE/assets/photos" && cp assets/photos/*.png assets/photos/CREDITS.txt "$STAGE/assets/photos/"; fi
+if [ -f assets/gtfs/feeds.txt ]; then mkdir -p "$STAGE/assets/gtfs" && cp assets/gtfs/*.tsv assets/gtfs/feeds.txt "$STAGE/assets/gtfs/"; fi
 "$BT/aapt2" compile --dir android/res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$JAR" --manifest android/AndroidManifest.xml \
   --min-sdk-version 24 --target-sdk-version 35 -A "$STAGE/assets" "$OUT/res.zip"
